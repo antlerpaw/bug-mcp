@@ -1,5 +1,7 @@
 # Antler & Paw Bug MCP
 
+🏠 Antler & Paw Labs home: https://antlerpaw.github.io/
+
 MCP server so the orgia agents actually watch the bug reports players send
 from the game pages. Zero dependencies, Node 18+, MCP over stdio.
 
