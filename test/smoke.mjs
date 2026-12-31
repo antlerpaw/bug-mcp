@@ -1,8 +1,38 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { handlers, ghApi, parseRateLimit, clampLimit } from "../server.mjs";
+import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity } from "../server.mjs";
 
 const repo = "antlerpaw/bug-reports";
+
+test("fingerprints normalize case, numbers, URLs, paths and whitespace", () => {
+  assert.equal(
+    bugFingerprint({ title: "Crash 42 at https://example.test/a", body: "  Save   failed in /home/player/save7 " }),
+    bugFingerprint({ title: "CRASH 900 at https://other.test/b", body: "save failed in C:\\Users\\Player\\save9" }),
+  );
+  assert.notEqual(bugFingerprint({ title: "Audio is silent", body: "" }), bugFingerprint({ title: "Controls are stuck", body: "" }));
+});
+
+test("deduplicator counts repeats inside the window and creates a new record after expiry", () => {
+  const record = createBugDeduplicator({ windowMs: 1000 });
+  const report = { title: "Menu error 12", body: "The menu fails to open" };
+  assert.equal(record(report, 100).duplicate, false);
+  const duplicate = record({ title: "MENU error 89", body: "The menu fails to open" }, 500);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.repeatCount, 2);
+  assert.equal(duplicate.lastOccurrence, 500);
+  const expired = record(report, 1501);
+  assert.equal(expired.duplicate, false);
+  assert.equal(expired.repeatCount, 1);
+});
+
+test("severity recognizes critical, high and ordinary reports in Polish and English", () => {
+  assert.equal(classifySeverity({ title: "Crash on launch", body: "" }), "critical");
+  assert.equal(classifySeverity({ title: "Utrata danych po zapisie", body: "" }), "critical");
+  assert.equal(classifySeverity({ title: "Game freezes in menu", body: "" }), "high");
+  assert.equal(classifySeverity({ title: "Gra się zawiesza w menu", body: "" }), "high");
+  assert.equal(classifySeverity({ title: "Błąd koloru przycisku", body: "" }), "medium");
+  assert.equal(classifySeverity({ title: "Missing localization", body: "" }), "low");
+});
 async function codeOf(promise, code) {
   await assert.rejects(promise, (error) => error.code === code);
 }

@@ -18,6 +18,51 @@ const DEFAULT_REPOS = [
 const ALLOWED_REPOS = new Set(DEFAULT_REPOS);
 const MAX_LABEL_LENGTH = 50;
 const MAX_COMMENT_LENGTH = 10000;
+export const DEFAULT_DEDUPE_WINDOW_MS = 15 * 60 * 1000;
+
+function normalizeFingerprintText(value) {
+  return String(value ?? "")
+    .toLocaleLowerCase("en")
+    .replace(/\b(?:https?:\/\/|www\.)\S+/giu, " ")
+    .replace(/(?:[a-z]:\\|\/|~\/)[^\s"'<>]+/giu, " ")
+    .replace(/\b\d+(?:[.,:]\d+)*\b/gu, " ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .replace(/\s+/gu, " ");
+}
+
+export function bugFingerprint(report = {}) {
+  return `${normalizeFingerprintText(report.title)} ${normalizeFingerprintText(report.body ?? report.description)}`.trim().replace(/\s+/gu, " ");
+}
+
+const SEVERITY_RULES = [
+  ["critical", /\b(?:crash(?:es|ed|ing)?|fatal|data[ -]?loss|lost data|security|breach|exploit|wyciek|utrata danych|utraci(?:ł|ła|li)|crash|awaria krytyczna|zawiesza się przy uruchomieniu)\b/iu],
+  ["high", /\b(?:blocker|blocked|unusable|cannot launch|doesn.t start|freez(?:e|es|ing)|corrupt(?:ed|ion)?|blocker|blokuje|nie uruchamia|zawiesza|zamarza|uszkodzone dane)\b/iu],
+  ["medium", /\b(?:error|broken|fail(?:ure|ed|s)?|bug|incorrect|błąd|nie działa|problem|wrong|niepoprawn)\b/iu],
+];
+
+export function classifySeverity(report = {}) {
+  const text = `${report.title ?? ""} ${report.body ?? report.description ?? ""}`;
+  for (const [severity, pattern] of SEVERITY_RULES) if (pattern.test(text)) return severity;
+  return "low";
+}
+
+export function createBugDeduplicator({ windowMs = DEFAULT_DEDUPE_WINDOW_MS } = {}) {
+  if (!Number.isFinite(windowMs) || windowMs < 0) throw new TypeError("windowMs must be a non-negative finite number.");
+  const recent = new Map();
+  return function recordBug(report, now = Date.now()) {
+    if (!Number.isFinite(now)) throw new TypeError("now must be a finite timestamp.");
+    const fingerprint = bugFingerprint(report);
+    if (!fingerprint) throw new TypeError("A title or body is required to fingerprint a report.");
+    const previous = recent.get(fingerprint);
+    const duplicate = previous && now - previous.lastOccurrence <= windowMs && now >= previous.lastOccurrence;
+    const record = duplicate
+      ? { ...previous, repeatCount: previous.repeatCount + 1, lastOccurrence: now }
+      : { fingerprint, repeatCount: 1, firstOccurrence: now, lastOccurrence: now };
+    recent.set(fingerprint, record);
+    return { duplicate: Boolean(duplicate), ...record, severity: classifySeverity(report) };
+  };
+}
 
 export class ToolError extends Error {
   constructor(code, message, details = {}) { super(message); this.code = code; this.details = details; }
@@ -150,10 +195,12 @@ export async function ghApi(path, fetchImpl = fetch) {
 }
 
 function slimIssue(repo, issue) {
+  const report = { title: issue.title, body: issue.body || "" };
   return {
     repo,
     number: issue.number,
     title: issue.title,
+    severity: classifySeverity(report),
     state: issue.state,
     labels: (issue.labels || []).map((l) => l.name),
     author: issue.user ? issue.user.login : null,
