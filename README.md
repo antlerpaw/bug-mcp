@@ -30,6 +30,12 @@ This server checks all three repos in one call, so no report rots unseen.
 Reads use the public GitHub API, no token needed. Writes go through the
 `gh` CLI, so no tokens live in this code or in your MCP config. If you set
 `GITHUB_TOKEN` in the environment it is used for reads only, for rate limits.
+Tool inputs are checked strictly: repository names must be one of the three
+listed repositories, state is `open`, `closed` or `all`, labels are limited to
+50 safe characters, issue numbers must be positive integers, and comments are
+limited to 10,000 characters after control characters are removed. List limits
+are clamped to 1–100. GitHub rate limits and network failures return structured
+tool errors; triage writes pass user values as individual `gh` arguments.
 
 ## Setup
 

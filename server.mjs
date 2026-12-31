@@ -15,6 +15,19 @@ const DEFAULT_REPOS = [
   "antlerpaw/snake-3d",
   "antlerpaw/puppygirl-vs-jelenie",
 ];
+const ALLOWED_REPOS = new Set(DEFAULT_REPOS);
+const MAX_LABEL_LENGTH = 50;
+const MAX_COMMENT_LENGTH = 10000;
+
+export class ToolError extends Error {
+  constructor(code, message, details = {}) { super(message); this.code = code; this.details = details; }
+}
+function requireObject(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) throw new ToolError("INVALID_ARGUMENTS", "Tool arguments must be an object.");
+}
+function knownKeys(args, allowed) {
+  for (const key of Object.keys(args)) if (!allowed.includes(key)) throw new ToolError("INVALID_ARGUMENTS", `Unknown argument: ${key}.`);
+}
 
 const TOOLS = [
   {
@@ -81,13 +94,44 @@ const TOOLS = [
 ];
 
 function checkRepo(repo) {
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo || "")) {
-    throw new Error(`Bad repo name: ${repo}. Expected owner/name.`);
-  }
+  if (typeof repo !== "string" || !ALLOWED_REPOS.has(repo)) throw new ToolError("INVALID_REPO", "repo must be one of the configured Antler & Paw repositories.", { allowed: [...ALLOWED_REPOS] });
   return repo;
 }
 
-async function ghApi(path) {
+function issueNumber(number) {
+  if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) throw new ToolError("INVALID_ISSUE_NUMBER", "number must be a positive integer.");
+  return number;
+}
+function validLabel(label) {
+  if (typeof label !== "string" || label.length < 1 || label.length > MAX_LABEL_LENGTH || !/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(label)) throw new ToolError("INVALID_LABEL", `Labels must be 1-${MAX_LABEL_LENGTH} characters and use letters, numbers, spaces, '.', '_' or '-'.`);
+  return label;
+}
+function cleanComment(comment) {
+  if (typeof comment !== "string") throw new ToolError("INVALID_COMMENT", "comment must be a string.");
+  const cleaned = comment.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, "").trim();
+  if (cleaned.length > MAX_COMMENT_LENGTH) throw new ToolError("COMMENT_TOO_LONG", `comment must be at most ${MAX_COMMENT_LENGTH} characters.`);
+  return cleaned;
+}
+export function clampLimit(limit) {
+  if (limit !== undefined && (typeof limit !== "number" || !Number.isFinite(limit))) throw new ToolError("INVALID_LIMIT", "limit must be a finite number.");
+  return limit === undefined ? 20 : Math.min(Math.max(Math.trunc(limit), 1), 100);
+}
+export function parseRateLimit(res, now = Date.now()) {
+  const raw = res.headers?.get?.("retry-after");
+  let seconds = null;
+  if (raw != null && raw !== "") {
+    const numeric = Number(raw);
+    if (Number.isFinite(numeric) && numeric >= 0) seconds = Math.ceil(numeric);
+    else { const date = Date.parse(raw); if (Number.isFinite(date)) seconds = Math.max(0, Math.ceil((date - now) / 1000)); }
+  }
+  if (seconds === null) {
+    const reset = Number(res.headers?.get?.("x-ratelimit-reset"));
+    if (Number.isFinite(reset) && reset > 0) seconds = Math.max(0, Math.ceil(reset - now / 1000));
+  }
+  return seconds;
+}
+
+export async function ghApi(path, fetchImpl = fetch) {
   const headers = {
     accept: "application/vnd.github+json",
     "user-agent": "antlerpaw-bug-mcp",
@@ -95,11 +139,14 @@ async function ghApi(path) {
   if (process.env.GITHUB_TOKEN) {
     headers.authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   }
-  const res = await fetch(`https://api.github.com${path}`, { headers });
+  let res;
+  try { res = await fetchImpl(`https://api.github.com${path}`, { headers }); }
+  catch { throw new ToolError("NETWORK_ERROR", "Could not reach the GitHub API. Check network connectivity and try again."); }
   if (!res.ok) {
-    throw new Error(`GitHub API ${res.status} for ${path}: ${await res.text()}`);
+    if (res.status === 403 || res.status === 429) throw new ToolError("RATE_LIMITED", "GitHub API rate limit or access restriction reached.", { status: res.status, retry_after_seconds: parseRateLimit(res) });
+    throw new ToolError("GITHUB_API_ERROR", `GitHub API request failed with status ${res.status}.`, { status: res.status });
   }
-  return res.json();
+  try { return await res.json(); } catch { throw new ToolError("GITHUB_API_ERROR", "GitHub API returned invalid JSON."); }
 }
 
 function slimIssue(repo, issue) {
@@ -118,9 +165,12 @@ function slimIssue(repo, issue) {
 }
 
 async function listBugReports(args = {}) {
+  requireObject(args); knownKeys(args, ["repo", "state", "label", "limit"]);
   const repos = args.repo ? [checkRepo(args.repo)] : DEFAULT_REPOS;
-  const state = args.state || "open";
-  const limit = Math.min(Math.max(args.limit || 20, 1), 100);
+  const state = args.state === undefined ? "open" : args.state;
+  if (!["open", "closed", "all"].includes(state)) throw new ToolError("INVALID_STATE", "state must be open, closed, or all.");
+  if (args.label !== undefined) validLabel(args.label);
+  const limit = clampLimit(args.limit);
   const reports = [];
   const errors = [];
   for (const repo of repos) {
@@ -146,11 +196,9 @@ async function listBugReports(args = {}) {
 }
 
 async function getBugReport(args = {}) {
+  requireObject(args); knownKeys(args, ["repo", "number"]);
   const repo = checkRepo(args.repo);
-  const number = Number(args.number);
-  if (!Number.isInteger(number) || number < 1) {
-    throw new Error("number must be a positive integer.");
-  }
+  const number = issueNumber(args.number);
   const issue = await ghApi(`/repos/${repo}/issues/${number}`);
   const comments = await ghApi(`/repos/${repo}/issues/${number}/comments?per_page=50`);
   return {
@@ -171,10 +219,12 @@ async function ghCli(args) {
 }
 
 async function triageBugReport(args = {}) {
+  requireObject(args); knownKeys(args, ["repo", "number", "labels", "comment"]);
   const repo = checkRepo(args.repo);
-  const number = String(Number(args.number));
-  const labels = Array.isArray(args.labels) ? args.labels.filter(Boolean) : [];
-  const comment = typeof args.comment === "string" ? args.comment.trim() : "";
+  const number = String(issueNumber(args.number));
+  if (args.labels !== undefined && !Array.isArray(args.labels)) throw new ToolError("INVALID_LABELS", "labels must be an array of strings.");
+  const labels = (args.labels || []).map(validLabel);
+  const comment = args.comment === undefined ? "" : cleanComment(args.comment);
   if (!labels.length && !comment) {
     throw new Error("Give labels and/or a comment to triage with.");
   }
@@ -201,7 +251,8 @@ async function triageBugReport(args = {}) {
   }
   const output = [];
   for (const cmd of commands) {
-    output.push(await ghCli(cmd));
+    try { output.push(await ghCli(cmd)); }
+    catch { throw new ToolError("TRIAGE_WRITE_FAILED", "GitHub CLI could not complete the triage write.", { repo, number: Number(number) }); }
   }
   return { done: true, repo, number: Number(number), labels, comment_posted: Boolean(comment), output };
 }
@@ -211,17 +262,18 @@ const HANDLERS = {
   get_bug_report: getBugReport,
   triage_bug_report: triageBugReport,
 };
+export const handlers = HANDLERS;
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
-async function handle(msg) {
+export async function handleMessage(msg, sendFn = send) {
   const { id, method, params } = msg;
   const isRequest = id !== undefined && id !== null;
   try {
     if (method === "initialize") {
-      send({
+      sendFn({
         jsonrpc: "2.0",
         id,
         result: {
@@ -233,15 +285,15 @@ async function handle(msg) {
     } else if (method === "notifications/initialized" || method === "notifications/cancelled") {
       // No reply for notifications.
     } else if (method === "ping") {
-      send({ jsonrpc: "2.0", id, result: {} });
+      sendFn({ jsonrpc: "2.0", id, result: {} });
     } else if (method === "tools/list") {
-      send({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
+      sendFn({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
     } else if (method === "tools/call") {
       const name = params && params.name;
       const handler = HANDLERS[name];
       if (!handler) throw new Error(`Unknown tool: ${name}`);
       const result = await handler((params && params.arguments) || {});
-      send({
+      sendFn({
         jsonrpc: "2.0",
         id,
         result: {
@@ -250,7 +302,7 @@ async function handle(msg) {
         },
       });
     } else if (isRequest) {
-      send({
+      sendFn({
         jsonrpc: "2.0",
         id,
         error: { code: -32601, message: `Method not found: ${method}` },
@@ -258,16 +310,17 @@ async function handle(msg) {
     }
   } catch (err) {
     if (method === "tools/call") {
-      send({
+      sendFn({
         jsonrpc: "2.0",
         id,
         result: {
           isError: true,
-          content: [{ type: "text", text: String(err.message || err) }],
+          content: [{ type: "text", text: JSON.stringify({ code: err.code || "INTERNAL_ERROR", message: err.message || String(err), details: err.details || {} }) }],
+          structuredContent: { error: { code: err.code || "INTERNAL_ERROR", message: err.message || String(err), details: err.details || {} } },
         },
       });
     } else if (isRequest) {
-      send({
+      sendFn({
         jsonrpc: "2.0",
         id,
         error: { code: -32603, message: String(err.message || err) },
@@ -276,6 +329,7 @@ async function handle(msg) {
   }
 }
 
+if (process.argv[1] && new URL(import.meta.url).pathname === process.argv[1]) {
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   const trimmed = line.trim();
@@ -286,5 +340,6 @@ rl.on("line", (line) => {
   } catch {
     return;
   }
-  handle(msg);
+  handleMessage(msg);
 });
+}
