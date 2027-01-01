@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports } from "../server.mjs";
+import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports, scoreBugReport } from "../server.mjs";
 
 const repo = "antlerpaw/bug-reports";
 
@@ -201,6 +201,33 @@ test("report prioritization groups cross-repo duplicates and ranks severity firs
   assert.deepEqual(result[2].duplicate_of, { repo: "antlerpaw/bug-reports", number: 3 });
   assert.equal(result[3].severity, "low");
   assert.equal(prioritizeBugReports([]).length, 0);
+});
+
+test("priority score explains severity, labels and duplicate volume at escalation boundaries", () => {
+  const normal = scoreBugReport({ severity: "low" });
+  assert.equal(normal.score, 10);
+  assert.equal(normal.escalation, "normal");
+  assert.deepEqual(normal.factors, [{ name: "severity", points: 10, detail: "low report" }]);
+
+  const priority = scoreBugReport({ severity: "medium", labels: ["blocker"] });
+  assert.equal(priority.score, 50);
+  assert.equal(priority.escalation, "priority");
+  const urgent = scoreBugReport({ severity: "high", labels: ["mobile"], duplicate_count: 2 });
+  assert.equal(urgent.score, 65);
+  assert.equal(urgent.escalation, "priority");
+  const exactUrgent = scoreBugReport({ severity: "critical", labels: ["mobile"] });
+  assert.equal(exactUrgent.score, 80);
+  assert.equal(exactUrgent.escalation, "urgent");
+  assert.deepEqual(exactUrgent.thresholds, { urgent: 75, priority: 45 });
+});
+
+test("priority scoring clamps volume, caps total and rejects invalid duplicate counts", () => {
+  const many = scoreBugReport({ severity: "critical", labels: ["blocker", "mobile"] }, { duplicateCount: 20 });
+  assert.equal(many.score, 100);
+  assert.equal(many.factors.find((factor) => factor.name === "duplicate_reports").points, 15);
+  assert.equal(many.escalation, "urgent");
+  assert.throws(() => scoreBugReport({}, { duplicateCount: 0 }), TypeError);
+  assert.throws(() => scoreBugReport({}, { duplicateCount: 1.5 }), TypeError);
 });
 async function codeOf(promise, code) {
   await assert.rejects(promise, (error) => error.code === code);

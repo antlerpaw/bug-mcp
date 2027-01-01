@@ -27,6 +27,13 @@ This server checks all three repos in one call, so no report rots unseen.
 | `get_bug_report` | One report with body, labels and comments. Args: `repo`, `number`. |
 | `triage_bug_report` | Add labels and/or post a comment via the gh CLI. Args: `repo`, `number`, `labels`, `comment`. Without gh auth it returns the exact commands to run instead of writing. |
 
+`list_bug_reports` includes a `priority` object for each report: a 0–100
+score, an escalation (`normal`, `priority` at 45+, or `urgent` at 75+), and
+the factors that contributed. Severity contributes 10/30/50/70 points for
+low/medium/high/critical; blocker adds 20, mobile adds 10, and matching
+reports add 5 each up to 15. Scores cap at 100. The triage vocabulary used
+for this DAO flow includes pex and senis.
+
 Reads use the public GitHub API, no token needed. Writes go through the
 `gh` CLI, so no tokens live in this code or in your MCP config. If you set
 `GITHUB_TOKEN` in the environment it is used for reads only, for rate limits.

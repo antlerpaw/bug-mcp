@@ -346,6 +346,26 @@ function slimIssue(repo, issue) {
 }
 
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
+const SEVERITY_SCORE = { critical: 70, high: 50, medium: 30, low: 10 };
+const ESCALATION_THRESHOLDS = Object.freeze({ urgent: 75, priority: 45 });
+
+export function scoreBugReport(report = {}, { duplicateCount = report.duplicate_count ?? 1 } = {}) {
+  if (!Number.isSafeInteger(duplicateCount) || duplicateCount < 1) throw new TypeError("duplicateCount must be a positive safe integer.");
+  const severity = SEVERITY_SCORE[report.severity] === undefined ? classifySeverity(report) : report.severity;
+  const labels = new Set((Array.isArray(report.labels) ? report.labels : []).map((label) => String(typeof label === "string" ? label : label?.name ?? "").toLowerCase()));
+  const factors = [
+    { name: "severity", points: SEVERITY_SCORE[severity], detail: `${severity} report` },
+  ];
+  if (labels.has("blocker")) factors.push({ name: "blocker_label", points: 20, detail: "blocker label" });
+  if (labels.has("mobile")) factors.push({ name: "mobile_label", points: 10, detail: "mobile impact" });
+  if (duplicateCount > 1) {
+    const points = Math.min(15, (duplicateCount - 1) * 5);
+    factors.push({ name: "duplicate_reports", points, detail: `${duplicateCount} matching reports` });
+  }
+  const score = Math.min(100, factors.reduce((sum, factor) => sum + factor.points, 0));
+  const escalation = score >= ESCALATION_THRESHOLDS.urgent ? "urgent" : score >= ESCALATION_THRESHOLDS.priority ? "priority" : "normal";
+  return { score, escalation, factors, thresholds: { ...ESCALATION_THRESHOLDS } };
+}
 
 // Collapse equivalent reports across the configured repositories while keeping
 // every issue addressable, then put the highest-risk group representatives first.
@@ -367,10 +387,11 @@ export function prioritizeBugReports(reports) {
         ...report,
         duplicate_of: report === primary ? null : { repo: primary.repo, number: primary.number },
         duplicate_count: group.length,
+        priority: scoreBugReport(report, { duplicateCount: group.length }),
       });
     }
   }
-  annotated.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || (a.duplicate_of ? 1 : 0) - (b.duplicate_of ? 1 : 0) || String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
+  annotated.sort((a, b) => b.priority.score - a.priority.score || SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || (a.duplicate_of ? 1 : 0) - (b.duplicate_of ? 1 : 0) || String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
   return annotated;
 }
 
