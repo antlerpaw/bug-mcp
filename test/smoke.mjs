@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry } from "../server.mjs";
+import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports } from "../server.mjs";
 
 const repo = "antlerpaw/bug-reports";
 
@@ -184,6 +184,23 @@ test("severity recognizes critical, high and ordinary reports in Polish and Engl
   assert.equal(classifySeverity({ title: "Gra się zawiesza w menu", body: "" }), "high");
   assert.equal(classifySeverity({ title: "Błąd koloru przycisku", body: "" }), "medium");
   assert.equal(classifySeverity({ title: "Missing localization", body: "" }), "low");
+});
+
+test("report prioritization groups cross-repo duplicates and ranks severity first", () => {
+  const reports = [
+    { repo: "antlerpaw/snake-3d", number: 8, title: "Menu error 42", body: "Menu will not open", severity: "medium", created_at: "2026-01-02", updated_at: "2026-01-04" },
+    { repo: "antlerpaw/bug-reports", number: 3, title: "MENU ERROR 99", body: "Menu will not open", severity: "medium", created_at: "2026-01-01", updated_at: "2026-01-03" },
+    { repo: "antlerpaw/puppygirl-vs-jelenie", number: 11, title: "Crash 5 on launch", body: "", severity: "critical", created_at: "2026-01-03", updated_at: "2026-01-03" },
+    { repo: "antlerpaw/snake-3d", number: 9, title: "Different sound issue", body: "Audio silent", severity: "low", created_at: "2026-01-02", updated_at: "2026-01-05" },
+  ];
+  const result = prioritizeBugReports(reports);
+  assert.equal(result[0].number, 11);
+  assert.equal(result[1].number, 3);
+  assert.equal(result[1].duplicate_count, 2);
+  assert.equal(result[1].duplicate_of, null);
+  assert.deepEqual(result[2].duplicate_of, { repo: "antlerpaw/bug-reports", number: 3 });
+  assert.equal(result[3].severity, "low");
+  assert.equal(prioritizeBugReports([]).length, 0);
 });
 async function codeOf(promise, code) {
   await assert.rejects(promise, (error) => error.code === code);

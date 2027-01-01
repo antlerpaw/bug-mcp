@@ -345,6 +345,35 @@ function slimIssue(repo, issue) {
   };
 }
 
+const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
+
+// Collapse equivalent reports across the configured repositories while keeping
+// every issue addressable, then put the highest-risk group representatives first.
+export function prioritizeBugReports(reports) {
+  const groups = new Map();
+  for (const report of reports) {
+    const fingerprint = bugFingerprint({ title: report.title, body: report.body ?? "" });
+    if (!fingerprint) continue;
+    const group = groups.get(fingerprint) ?? [];
+    group.push(report);
+    groups.set(fingerprint, group);
+  }
+  const annotated = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")) || a.repo.localeCompare(b.repo) || a.number - b.number);
+    const primary = group[0];
+    for (const report of group) {
+      annotated.push({
+        ...report,
+        duplicate_of: report === primary ? null : { repo: primary.repo, number: primary.number },
+        duplicate_count: group.length,
+      });
+    }
+  }
+  annotated.sort((a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || (a.duplicate_of ? 1 : 0) - (b.duplicate_of ? 1 : 0) || String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
+  return annotated;
+}
+
 async function listBugReports(args = {}) {
   requireObject(args); knownKeys(args, ["repo", "state", "label", "limit"]);
   const repos = args.repo ? [checkRepo(args.repo)] : DEFAULT_REPOS;
@@ -372,8 +401,8 @@ async function listBugReports(args = {}) {
       errors.push({ repo, error: String(err.message || err) });
     }
   }
-  reports.sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1));
-  return { count: reports.length, reports, errors };
+  const prioritized = prioritizeBugReports(reports);
+  return { count: prioritized.length, unique_count: new Set(prioritized.filter((report) => !report.duplicate_of).map((report) => `${report.repo}#${report.number}`)).size, reports: prioritized, errors };
 }
 
 async function getBugReport(args = {}) {
