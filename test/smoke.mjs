@@ -92,6 +92,48 @@ test("persistent registry validates configuration and report timestamps", async 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test("persistent registry rejects oversized snapshots without parsing a truncated tail", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-"));
+  const filePath = join(dir, "registry.json");
+  try {
+    await writeFile(filePath, JSON.stringify({ version: 1, entries: [
+      { fingerprint: "should not load", repeatCount: 2, firstOccurrence: 1, lastOccurrence: 2 },
+    ] }).padEnd(300, " "));
+    const registry = new PersistentBugRegistry({ filePath, maxBytes: 256 });
+    assert.equal((await registry.record({ title: "should not load" }, 3)).duplicate, false);
+    assert.equal(registry.entries.size, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("failed registry writes do not mutate memory and can be retried", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-"));
+  const blocker = join(dir, "blocked");
+  try {
+    await writeFile(blocker, "file blocks registry directory");
+    const registry = new PersistentBugRegistry({ filePath: join(blocker, "registry.json") });
+    await assert.rejects(registry.record({ title: "Retryable report" }, 10), (error) => ["EEXIST", "ENOTDIR"].includes(error.code));
+    assert.equal(registry.entries.size, 0);
+    await rm(blocker);
+    await registry.record({ title: "Retryable report" }, 20);
+    assert.equal(registry.entries.size, 1);
+    assert.equal((await registry.record({ title: "Retryable report" }, 30)).repeatCount, 2);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("concurrent load callers share a complete registry load", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-"));
+  const filePath = join(dir, "registry.json");
+  try {
+    await writeFile(filePath, JSON.stringify({ version: 1, entries: [
+      { fingerprint: "loaded report", repeatCount: 3, firstOccurrence: 1, lastOccurrence: 2 },
+    ] }));
+    const registry = new PersistentBugRegistry({ filePath });
+    const results = await Promise.all([registry.load(), registry.load(), registry.load()]);
+    assert.ok(results.every((result) => result === registry));
+    assert.equal(registry.entries.get("loaded report").repeatCount, 3);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("severity recognizes critical, high and ordinary reports in Polish and English", () => {
   assert.equal(classifySeverity({ title: "Crash on launch", body: "" }), "critical");
   assert.equal(classifySeverity({ title: "Utrata danych po zapisie", body: "" }), "critical");

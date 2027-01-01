@@ -79,23 +79,29 @@ export class PersistentBugRegistry {
     this.maxBytes = maxBytes;
     this.entries = new Map();
     this.loaded = false;
+    this.loadPromise = null;
     this.writeQueue = Promise.resolve();
   }
 
   async load() {
     if (this.loaded) return this;
-    this.loaded = true;
-    let raw;
-    try { raw = await readFile(this.filePath, "utf8"); }
-    catch (error) { if (error.code === "ENOENT") return this; throw error; }
-    if (Buffer.byteLength(raw) > this.maxBytes) raw = raw.slice(-this.maxBytes);
-    let parsed;
-    try { parsed = JSON.parse(raw); } catch { return this; }
-    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) return this;
-    const valid = parsed.entries.filter((entry) => entry && typeof entry.fingerprint === "string" && entry.fingerprint.length > 0 && Number.isSafeInteger(entry.repeatCount) && entry.repeatCount > 0 && Number.isFinite(entry.firstOccurrence) && Number.isFinite(entry.lastOccurrence) && entry.firstOccurrence <= entry.lastOccurrence);
-    valid.sort((a, b) => a.lastOccurrence - b.lastOccurrence);
-    for (const entry of valid.slice(-this.maxEntries)) this.entries.set(entry.fingerprint, entry);
-    return this;
+    if (!this.loadPromise) this.loadPromise = (async () => {
+      let raw;
+      try { raw = await readFile(this.filePath, "utf8"); }
+      catch (error) { if (error.code === "ENOENT") { this.loaded = true; return this; } throw error; }
+      if (Buffer.byteLength(raw) <= this.maxBytes) {
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch {}
+        if (parsed?.version === 1 && Array.isArray(parsed.entries)) {
+          const valid = parsed.entries.filter((entry) => entry && typeof entry.fingerprint === "string" && entry.fingerprint.length > 0 && Number.isSafeInteger(entry.repeatCount) && entry.repeatCount > 0 && Number.isFinite(entry.firstOccurrence) && Number.isFinite(entry.lastOccurrence) && entry.firstOccurrence <= entry.lastOccurrence);
+          valid.sort((a, b) => a.lastOccurrence - b.lastOccurrence);
+          for (const entry of valid.slice(-this.maxEntries)) this.entries.set(entry.fingerprint, entry);
+        }
+      }
+      this.loaded = true;
+      return this;
+    })().finally(() => { this.loadPromise = null; });
+    return this.loadPromise;
   }
 
   record(report, now = Date.now()) {
@@ -109,18 +115,20 @@ export class PersistentBugRegistry {
     const entry = duplicate
       ? { ...previous, repeatCount: previous.repeatCount + 1, lastOccurrence: now }
       : { fingerprint, repeatCount: 1, firstOccurrence: now, lastOccurrence: now };
-    this.entries.delete(fingerprint);
-    this.entries.set(fingerprint, entry);
-    while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value);
-    await this.writeSnapshot();
+    const next = new Map(this.entries);
+    next.delete(fingerprint);
+    next.set(fingerprint, entry);
+    while (next.size > this.maxEntries) next.delete(next.keys().next().value);
+    await this.writeSnapshot(next);
+    this.entries = next;
     return { duplicate, ...entry, severity: classifySeverity(report) };
     });
     this.writeQueue = operation.catch(() => {});
     return operation;
   }
 
-  async writeSnapshot() {
-      const entries = [...this.entries.values()];
+  async writeSnapshot(source = this.entries) {
+      const entries = [...source.values()];
       let payload = JSON.stringify({ version: 1, entries });
       while (Buffer.byteLength(payload) > this.maxBytes && entries.length > 1) {
         entries.shift();
