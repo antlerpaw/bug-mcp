@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports, scoreBugReport } from "../server.mjs";
+import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports, scoreBugReport, createBugQueueReport } from "../server.mjs";
 
 const repo = "antlerpaw/bug-reports";
 
@@ -228,6 +228,36 @@ test("priority scoring clamps volume, caps total and rejects invalid duplicate c
   assert.equal(many.escalation, "urgent");
   assert.throws(() => scoreBugReport({}, { duplicateCount: 0 }), TypeError);
   assert.throws(() => scoreBugReport({}, { duplicateCount: 1.5 }), TypeError);
+});
+
+test("queue report combines priority, duplicate grouping, SLA deadlines and useful totals", () => {
+  const now = Date.parse("2026-01-04T00:00:00Z");
+  const reports = [
+    { repo, number: 1, title: "Crash on launch", body: "", created_at: "2026-01-03T18:00:00Z", labels: ["blocker"] },
+    { repo: "antlerpaw/snake-3d", number: 2, title: "CRASH 88 on launch", body: "", created_at: "2026-01-03T20:00:00Z", labels: [] },
+    { repo, number: 3, title: "Color error", body: "", created_at: "2025-12-31T00:00:00Z", labels: [] },
+    { repo, number: 4, title: "No timestamp issue", body: "", created_at: "unknown", labels: [] },
+  ];
+  const result = createBugQueueReport(reports, { now, errors: [{ repo, error: "rate limited" }] });
+  assert.equal(result.summary.report_count, 4);
+  assert.equal(result.summary.unique_count, 3);
+  assert.equal(result.summary.duplicate_count, 1);
+  assert.equal(result.summary.overdue_count, 2);
+  assert.equal(result.summary.unknown_age_count, 1);
+  assert.equal(result.summary.urgent_count, 1);
+  assert.equal(result.reports[0].sla_target_hours, 4);
+  assert.equal(result.reports[0].sla_status, "overdue");
+  assert.equal(result.reports[0].age_hours, 6);
+  assert.equal(result.reports.find((item) => item.number === 2).duplicate_of.number, 1);
+  assert.equal(result.reports.find((item) => item.number === 4).sla_status, "unknown");
+  assert.deepEqual(result.errors, [{ repo, error: "rate limited" }]);
+});
+
+test("queue report validates SLA configuration and tool arguments", async () => {
+  assert.throws(() => createBugQueueReport([], { slaHours: { critical: -1, high: 24, medium: 72, low: 168 } }), /non-negative/);
+  assert.throws(() => createBugQueueReport([], { now: NaN }), /timestamp/);
+  await codeOf(handlers.bug_queue_report({ stray: true }), "INVALID_ARGUMENTS");
+  await codeOf(handlers.bug_queue_report({ sla_hours: { urgent: 1 } }), "INVALID_SLA");
 });
 async function codeOf(promise, code) {
   await assert.rejects(promise, (error) => error.code === code);

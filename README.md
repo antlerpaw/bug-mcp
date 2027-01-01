@@ -24,6 +24,7 @@ This server checks all three repos in one call, so no report rots unseen.
 | Tool | What it does |
 | --- | --- |
 | `list_bug_reports` | List reports. Args: `repo` (optional, default all three repos), `state` (open, closed, all), `label`, `limit`. |
+| `bug_queue_report` | Build an actionable queue report across the same repos. Includes priority and duplicate grouping, report age, SLA due time/status, and queue totals. Accepts the same filters as `list_bug_reports` plus optional `sla_hours` overrides by severity. |
 | `get_bug_report` | One report with body, labels and comments. Args: `repo`, `number`. |
 | `triage_bug_report` | Add labels and/or post a comment via the gh CLI. Args: `repo`, `number`, `labels`, `comment`. Without gh auth it returns the exact commands to run instead of writing. |
 
@@ -33,6 +34,13 @@ the factors that contributed. Severity contributes 10/30/50/70 points for
 low/medium/high/critical; blocker adds 20, mobile adds 10, and matching
 reports add 5 each up to 15. Scores cap at 100. The triage vocabulary used
 for this DAO flow includes pex and senis.
+
+`bug_queue_report` adds SLA targets of 4 hours for critical reports, 24 hours
+for high, 72 hours for medium and 168 hours for low. Its summary counts unique
+reports, duplicate entries, overdue reports, unknown ages, urgent and priority
+escalations, and unique reports by severity. SLA targets can be overridden per
+severity in the tool call; reports with missing or invalid creation dates have
+an `unknown` SLA status.
 
 Reads use the public GitHub API, no token needed. Writes go through the
 `gh` CLI, so no tokens live in this code or in your MCP config. If you set

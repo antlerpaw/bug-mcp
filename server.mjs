@@ -266,6 +266,11 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { file_path: { type: "string" }, max_entries: { type: "number" }, max_bytes: { type: "number" } }, required: ["file_path"] },
   },
   {
+    name: "bug_queue_report",
+    description: "Create an actionable queue report across configured repositories with priority, duplicates, age, severity-based SLA status and totals. Default targets: critical 4h, high 24h, medium 72h, low 168h.",
+    inputSchema: { type: "object", properties: { repo: { type: "string" }, state: { type: "string", enum: ["open", "closed", "all"] }, label: { type: "string" }, limit: { type: "number" }, sla_hours: { type: "object", properties: { critical: { type: "number" }, high: { type: "number" }, medium: { type: "number" }, low: { type: "number" } } } } },
+  },
+  {
     name: "import_dedupe_registry",
     description: "Zaimportuj JSON rejestru deduplikacji v1 z walidacją schematu i limitów; zwraca raport po polsku.",
     inputSchema: { type: "object", properties: { file_path: { type: "string" }, json: { type: "string" }, mode: { type: "string", enum: ["merge", "replace"] }, max_entries: { type: "number" }, max_bytes: { type: "number" } }, required: ["file_path", "json"] },
@@ -348,6 +353,7 @@ function slimIssue(repo, issue) {
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3 };
 const SEVERITY_SCORE = { critical: 70, high: 50, medium: 30, low: 10 };
 const ESCALATION_THRESHOLDS = Object.freeze({ urgent: 75, priority: 45 });
+export const DEFAULT_SLA_HOURS = Object.freeze({ critical: 4, high: 24, medium: 72, low: 168 });
 
 export function scoreBugReport(report = {}, { duplicateCount = report.duplicate_count ?? 1 } = {}) {
   if (!Number.isSafeInteger(duplicateCount) || duplicateCount < 1) throw new TypeError("duplicateCount must be a positive safe integer.");
@@ -393,6 +399,36 @@ export function prioritizeBugReports(reports) {
   }
   annotated.sort((a, b) => b.priority.score - a.priority.score || SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] || (a.duplicate_of ? 1 : 0) - (b.duplicate_of ? 1 : 0) || String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? "")));
   return annotated;
+}
+
+// Add actionable age and SLA signals to the prioritized cross-repository queue.
+export function createBugQueueReport(reports, { now = Date.now(), slaHours = DEFAULT_SLA_HOURS, state = "open", errors = [] } = {}) {
+  if (!Number.isFinite(now)) throw new TypeError("now must be a finite timestamp.");
+  if (!slaHours || typeof slaHours !== "object" || Array.isArray(slaHours)) throw new TypeError("slaHours must be a severity-to-hours object.");
+  for (const severity of Object.keys(DEFAULT_SLA_HOURS)) {
+    if (!Number.isFinite(slaHours[severity]) || slaHours[severity] < 0) throw new TypeError(`SLA for ${severity} must be a non-negative finite number.`);
+  }
+  if (!Array.isArray(reports)) throw new TypeError("reports must be an array.");
+  const queue = prioritizeBugReports(reports).map((report) => {
+    const severity = report.severity ?? classifySeverity(report);
+    const created = Date.parse(report.created_at);
+    const ageHours = Number.isFinite(created) ? Math.max(0, (now - created) / 3_600_000) : null;
+    const targetHours = slaHours[severity] ?? slaHours.low;
+    const dueAt = Number.isFinite(created) ? new Date(created + targetHours * 3_600_000).toISOString() : null;
+    const slaStatus = ageHours === null ? "unknown" : ageHours > targetHours ? "overdue" : "within_sla";
+    return { ...report, severity, age_hours: ageHours === null ? null : Math.round(ageHours * 10) / 10, sla_target_hours: targetHours, sla_due_at: dueAt, sla_status: slaStatus };
+  });
+  const unique = queue.filter((report) => !report.duplicate_of);
+  const bySeverity = Object.fromEntries(Object.keys(DEFAULT_SLA_HOURS).map((severity) => [severity, unique.filter((report) => report.severity === severity).length]));
+  return {
+    generated_at: new Date(now).toISOString(), state,
+    summary: { report_count: queue.length, unique_count: unique.length, duplicate_count: queue.length - unique.length,
+      overdue_count: unique.filter((report) => report.sla_status === "overdue").length,
+      unknown_age_count: unique.filter((report) => report.sla_status === "unknown").length,
+      urgent_count: unique.filter((report) => report.priority.escalation === "urgent").length,
+      priority_count: unique.filter((report) => report.priority.escalation === "priority").length, by_severity: bySeverity },
+    sla_hours: { ...slaHours }, reports: queue, errors,
+  };
 }
 
 async function listBugReports(args = {}) {
@@ -442,6 +478,17 @@ async function getBugReport(args = {}) {
       url: c.html_url,
     })),
   };
+}
+
+async function bugQueueReport(args = {}) {
+  requireObject(args); knownKeys(args, ["repo", "state", "label", "limit", "sla_hours"]);
+  const suppliedSla = args.sla_hours ?? {};
+  if (!suppliedSla || typeof suppliedSla !== "object" || Array.isArray(suppliedSla)) throw new ToolError("INVALID_SLA", "sla_hours must be an object.");
+  for (const key of Object.keys(suppliedSla)) if (!Object.hasOwn(DEFAULT_SLA_HOURS, key)) throw new ToolError("INVALID_SLA", `Unknown SLA severity: ${key}.`);
+  const slaHours = { ...DEFAULT_SLA_HOURS, ...suppliedSla };
+  const listed = await listBugReports({ repo: args.repo, state: args.state, label: args.label, limit: args.limit });
+  try { return createBugQueueReport(listed.reports, { slaHours, state: args.state ?? "open", errors: listed.errors }); }
+  catch (error) { if (error instanceof TypeError) throw new ToolError("INVALID_SLA", error.message); throw error; }
 }
 
 async function ghCli(args) {
@@ -508,6 +555,7 @@ async function importDedupeRegistry(args = {}) {
 const HANDLERS = {
   list_bug_reports: listBugReports,
   get_bug_report: getBugReport,
+  bug_queue_report: bugQueueReport,
   triage_bug_report: triageBugReport,
   export_dedupe_registry: exportDedupeRegistry,
   import_dedupe_registry: importDedupeRegistry,
