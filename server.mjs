@@ -140,6 +140,52 @@ export class PersistentBugRegistry {
       try { await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 }); await rename(tempPath, this.filePath); }
       catch (error) { try { await unlink(tempPath); } catch {} throw error; }
   }
+
+  async exportRegistry() {
+    const operation = this.writeQueue.then(async () => {
+      if (!this.loaded) await this.load();
+      const document = { version: 1, entries: [...this.entries.values()].sort((a, b) => a.lastOccurrence - b.lastOccurrence) };
+      const json = JSON.stringify(document, null, 2);
+      if (Buffer.byteLength(json) > this.maxBytes) throw new ToolError("REGISTRY_TOO_LARGE", "Eksport przekracza skonfigurowany limit rozmiaru.");
+      return { format: "antlerpaw-bug-dedupe", version: 1, entry_count: document.entries.length, json };
+    });
+    this.writeQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  async importRegistry(input, { mode = "merge" } = {}) {
+    const operation = this.writeQueue.then(async () => {
+      if (!this.loaded) await this.load();
+      if (mode !== "merge" && mode !== "replace") throw new ToolError("INVALID_IMPORT_MODE", "Tryb importu musi mieć wartość merge albo replace.");
+      if (typeof input !== "string") throw new ToolError("INVALID_IMPORT", "Dane importu muszą być tekstem JSON.");
+      const bytes = Buffer.byteLength(input);
+      if (bytes > this.maxBytes) throw new ToolError("IMPORT_TOO_LARGE", `Import ma ${bytes} bajtów; limit wynosi ${this.maxBytes}.`, { bytes, max_bytes: this.maxBytes });
+      let parsed;
+      try { parsed = JSON.parse(input); } catch { throw new ToolError("INVALID_IMPORT_JSON", "Import nie zawiera poprawnego JSON."); }
+      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) throw new ToolError("INVALID_IMPORT_SCHEMA", "Wymagany schemat: obiekt version=1 oraz tablica entries.");
+      if (parsed.entries.length > this.maxEntries) throw new ToolError("IMPORT_TOO_MANY_ENTRIES", `Import zawiera ${parsed.entries.length} wpisów; limit wynosi ${this.maxEntries}.`, { entries: parsed.entries.length, max_entries: this.maxEntries });
+      const issues = [];
+      const imported = new Map();
+      parsed.entries.forEach((entry, index) => {
+        const valid = entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.fingerprint === "string" && entry.fingerprint.length > 0 && Buffer.byteLength(entry.fingerprint) <= 4096 && Number.isSafeInteger(entry.repeatCount) && entry.repeatCount > 0 && Number.isFinite(entry.firstOccurrence) && Number.isFinite(entry.lastOccurrence) && entry.firstOccurrence <= entry.lastOccurrence;
+        if (!valid) { issues.push({ indeks: index, powod: "niepoprawne pola wpisu" }); return; }
+        imported.set(entry.fingerprint, { fingerprint: entry.fingerprint, repeatCount: entry.repeatCount, firstOccurrence: entry.firstOccurrence, lastOccurrence: entry.lastOccurrence });
+      });
+      if (issues.length) throw new ToolError("INVALID_IMPORT_ENTRIES", `Import odrzucony: ${issues.length} wpisów ma niepoprawny schemat.`, { raport_pl: { liczba_blednych_wpisow: issues.length, przyklady: issues.slice(0, 20) } });
+      const next = mode === "replace" ? new Map() : new Map(this.entries);
+      for (const [fingerprint, entry] of imported) {
+        const previous = next.get(fingerprint);
+        if (!previous || entry.lastOccurrence >= previous.lastOccurrence) next.set(fingerprint, entry);
+      }
+      const ordered = [...next.values()].sort((a, b) => a.lastOccurrence - b.lastOccurrence).slice(-this.maxEntries);
+      const bounded = new Map(ordered.map((entry) => [entry.fingerprint, entry]));
+      await this.writeSnapshot(bounded);
+      this.entries = bounded;
+      return { imported: imported.size, registry_entries: bounded.size, mode, raport_pl: { tryb: mode === "merge" ? "scalono wpisy" : "zastąpiono rejestr", wczytano: imported.size, w_rejestrze: bounded.size, odrzucono: 0 } };
+    });
+    this.writeQueue = operation.catch(() => {});
+    return operation;
+  }
 }
 
 export class ToolError extends Error {
@@ -213,6 +259,16 @@ const TOOLS = [
       },
       required: ["repo", "number"],
     },
+  },
+  {
+    name: "export_dedupe_registry",
+    description: "Eksportuj lokalny rejestr deduplikacji jako przenośny JSON v1. Wymaga file_path do pliku rejestru.",
+    inputSchema: { type: "object", properties: { file_path: { type: "string" }, max_entries: { type: "number" }, max_bytes: { type: "number" } }, required: ["file_path"] },
+  },
+  {
+    name: "import_dedupe_registry",
+    description: "Zaimportuj JSON rejestru deduplikacji v1 z walidacją schematu i limitów; zwraca raport po polsku.",
+    inputSchema: { type: "object", properties: { file_path: { type: "string" }, json: { type: "string" }, mode: { type: "string", enum: ["merge", "replace"] }, max_entries: { type: "number" }, max_bytes: { type: "number" } }, required: ["file_path", "json"] },
   },
 ];
 
@@ -382,10 +438,29 @@ async function triageBugReport(args = {}) {
   return { done: true, repo, number: Number(number), labels, comment_posted: Boolean(comment), output };
 }
 
+function registryForTool(args) {
+  requireObject(args);
+  if (typeof args.file_path !== "string" || !args.file_path) throw new ToolError("INVALID_ARGUMENTS", "file_path musi być niepustym tekstem.");
+  const maxEntries = args.max_entries === undefined ? 10000 : args.max_entries;
+  const maxBytes = args.max_bytes === undefined ? 5 * 1024 * 1024 : args.max_bytes;
+  return new PersistentBugRegistry({ filePath: args.file_path, maxEntries, maxBytes });
+}
+async function exportDedupeRegistry(args = {}) {
+  knownKeys(args, ["file_path", "max_entries", "max_bytes"]);
+  return registryForTool(args).exportRegistry();
+}
+async function importDedupeRegistry(args = {}) {
+  knownKeys(args, ["file_path", "json", "mode", "max_entries", "max_bytes"]);
+  if (typeof args.json !== "string") throw new ToolError("INVALID_ARGUMENTS", "json musi być tekstem.");
+  return registryForTool(args).importRegistry(args.json, { mode: args.mode ?? "merge" });
+}
+
 const HANDLERS = {
   list_bug_reports: listBugReports,
   get_bug_report: getBugReport,
   triage_bug_report: triageBugReport,
+  export_dedupe_registry: exportDedupeRegistry,
+  import_dedupe_registry: importDedupeRegistry,
 };
 export const handlers = HANDLERS;
 

@@ -134,6 +134,49 @@ test("concurrent load callers share a complete registry load", async () => {
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test("registry exports portable JSON and imports with merge and replace reports", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-transfer-"));
+  const filePath = join(dir, "registry.json");
+  try {
+    const registry = new PersistentBugRegistry({ filePath, maxEntries: 4 });
+    await registry.record({ title: "Existing report" }, 10);
+    const document = { version: 1, entries: [
+      { fingerprint: "existing report", repeatCount: 4, firstOccurrence: 1, lastOccurrence: 20 },
+      { fingerprint: "imported report", repeatCount: 2, firstOccurrence: 5, lastOccurrence: 15 },
+    ] };
+    const merged = await registry.importRegistry(JSON.stringify(document));
+    assert.deepEqual(merged.raport_pl, { tryb: "scalono wpisy", wczytano: 2, w_rejestrze: 2, odrzucono: 0 });
+    assert.equal(registry.entries.get("existing report").repeatCount, 4);
+    const exported = await registry.exportRegistry();
+    assert.equal(exported.format, "antlerpaw-bug-dedupe");
+    assert.equal(exported.entry_count, 2);
+    assert.deepEqual(JSON.parse(exported.json).entries.map((entry) => entry.fingerprint), ["imported report", "existing report"]);
+    const replaced = await registry.importRegistry(JSON.stringify({ version: 1, entries: [document.entries[1]] }), { mode: "replace" });
+    assert.equal(replaced.raport_pl.tryb, "zastąpiono rejestr");
+    assert.deepEqual([...registry.entries.keys()], ["imported report"]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("registry import rejects malformed schema, entries, oversize and entry count without changing state", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-transfer-"));
+  const filePath = join(dir, "registry.json");
+  try {
+    const registry = new PersistentBugRegistry({ filePath, maxEntries: 1, maxBytes: 512 });
+    await registry.record({ title: "Keep this" }, 10);
+    await assert.rejects(registry.importRegistry("{"), (error) => error.code === "INVALID_IMPORT_JSON");
+    await assert.rejects(registry.importRegistry(JSON.stringify({ version: 2, entries: [] })), (error) => error.code === "INVALID_IMPORT_SCHEMA");
+    await assert.rejects(registry.importRegistry(JSON.stringify({ version: 1, entries: [{ fingerprint: "x", repeatCount: 0, firstOccurrence: 1, lastOccurrence: 1 }] })), (error) => error.code === "INVALID_IMPORT_ENTRIES" && error.details.raport_pl.liczba_blednych_wpisow === 1);
+    await assert.rejects(registry.importRegistry(JSON.stringify({ version: 1, entries: [{ fingerprint: "a", repeatCount: 1, firstOccurrence: 1, lastOccurrence: 1 }, { fingerprint: "b", repeatCount: 1, firstOccurrence: 1, lastOccurrence: 1 }] })), (error) => error.code === "IMPORT_TOO_MANY_ENTRIES");
+    await assert.rejects(registry.importRegistry(" ".repeat(513)), (error) => error.code === "IMPORT_TOO_LARGE");
+    assert.deepEqual([...registry.entries.keys()], ["keep this"]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("registry import and export are exposed as validated MCP tools", async () => {
+  await codeOf(handlers.import_dedupe_registry({ file_path: "x", json: JSON.stringify({ version: 1, entries: [] }), stray: true }), "INVALID_ARGUMENTS");
+  await codeOf(handlers.export_dedupe_registry({ file_path: "" }), "INVALID_ARGUMENTS");
+});
+
 test("severity recognizes critical, high and ordinary reports in Polish and English", () => {
   assert.equal(classifySeverity({ title: "Crash on launch", body: "" }), "critical");
   assert.equal(classifySeverity({ title: "Utrata danych po zapisie", body: "" }), "critical");
