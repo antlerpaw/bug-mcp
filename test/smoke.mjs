@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity } from "../server.mjs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry } from "../server.mjs";
 
 const repo = "antlerpaw/bug-reports";
 
@@ -23,6 +26,70 @@ test("deduplicator counts repeats inside the window and creates a new record aft
   const expired = record(report, 1501);
   assert.equal(expired.duplicate, false);
   assert.equal(expired.repeatCount, 1);
+});
+
+test("persistent registry survives restart and respects the dedupe window", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-"));
+  const filePath = join(dir, "registry.json");
+  try {
+    const first = new PersistentBugRegistry({ filePath, windowMs: 1000 });
+    assert.equal((await first.record({ title: "Menu error 12" }, 100)).duplicate, false);
+    const restored = new PersistentBugRegistry({ filePath, windowMs: 1000 });
+    assert.equal((await restored.record({ title: "MENU error 90" }, 500)).duplicate, true);
+    assert.equal((await new PersistentBugRegistry({ filePath, windowMs: 1000 }).record({ title: "Menu error 1" }, 1600)).repeatCount, 1);
+    const stored = JSON.parse(await readFile(filePath, "utf8"));
+    assert.equal(stored.version, 1);
+    assert.equal(stored.entries.length, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("persistent registry ignores malformed files and filters damaged entries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-"));
+  const filePath = join(dir, "registry.json");
+  try {
+    const registry = new PersistentBugRegistry({ filePath });
+    assert.equal((await registry.record({ title: "Fresh report" }, 10)).repeatCount, 1);
+    await writeFile(filePath, "{ broken", "utf8");
+    const malformed = new PersistentBugRegistry({ filePath });
+    assert.equal((await malformed.record({ title: "Fresh report" }, 20)).duplicate, false);
+    await writeFile(filePath, JSON.stringify({ version: 1, entries: [
+      { fingerprint: "safe record", repeatCount: 2, firstOccurrence: 1, lastOccurrence: 2 },
+      { fingerprint: "broken record", repeatCount: -1, firstOccurrence: 1, lastOccurrence: 2 },
+      null,
+    ] }));
+    const restored = await new PersistentBugRegistry({ filePath }).load();
+    assert.equal(restored.entries.size, 1);
+    assert.equal((await restored.record({ title: "Safe record" }, 3)).duplicate, true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("persistent registry rotates oldest entries, caps file size and serializes concurrent writes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-"));
+  const filePath = join(dir, "nested", "registry.json");
+  try {
+    const registry = new PersistentBugRegistry({ filePath, maxEntries: 2, maxBytes: 512 });
+    await Promise.all([
+      registry.record({ title: "First unique issue" }, 1),
+      registry.record({ title: "Second unique issue" }, 2),
+      registry.record({ title: "Third unique issue" }, 3),
+    ]);
+    const raw = await readFile(filePath, "utf8");
+    const saved = JSON.parse(raw);
+    assert.ok(Buffer.byteLength(raw) <= 512);
+    assert.deepEqual(saved.entries.map((entry) => entry.fingerprint), ["second unique issue", "third unique issue"]);
+    await assert.rejects(new PersistentBugRegistry({ filePath, maxBytes: 256 }).record({ title: "x".repeat(300) }, 4), (error) => error.code === "REGISTRY_TOO_LARGE");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("persistent registry validates configuration and report timestamps", async () => {
+  assert.throws(() => new PersistentBugRegistry(), /filePath/);
+  assert.throws(() => new PersistentBugRegistry({ filePath: "/tmp/x", maxEntries: 0 }), /maxEntries/);
+  const dir = await mkdtemp(join(tmpdir(), "bug-registry-"));
+  try {
+    const registry = new PersistentBugRegistry({ filePath: join(dir, "r.json") });
+    await assert.rejects(registry.record({ title: "valid" }, NaN), /timestamp/);
+    await assert.rejects(registry.record({}, 1), /title or body/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("severity recognizes critical, high and ordinary reports in Polish and English", () => {

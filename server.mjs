@@ -7,6 +7,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import readline from "node:readline";
+import { readFile, mkdir, writeFile, rename, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
@@ -62,6 +64,74 @@ export function createBugDeduplicator({ windowMs = DEFAULT_DEDUPE_WINDOW_MS } = 
     recent.set(fingerprint, record);
     return { duplicate: Boolean(duplicate), ...record, severity: classifySeverity(report) };
   };
+}
+
+// A compact, atomically replaced JSON registry keeps deduplication across restarts.
+export class PersistentBugRegistry {
+  constructor({ filePath, windowMs = DEFAULT_DEDUPE_WINDOW_MS, maxEntries = 10000, maxBytes = 5 * 1024 * 1024 } = {}) {
+    if (typeof filePath !== "string" || !filePath) throw new TypeError("filePath must be a non-empty string.");
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new TypeError("maxEntries must be a positive safe integer.");
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 256) throw new TypeError("maxBytes must be a safe integer of at least 256.");
+    if (!Number.isFinite(windowMs) || windowMs < 0) throw new TypeError("windowMs must be a non-negative finite number.");
+    this.filePath = filePath;
+    this.windowMs = windowMs;
+    this.maxEntries = maxEntries;
+    this.maxBytes = maxBytes;
+    this.entries = new Map();
+    this.loaded = false;
+    this.writeQueue = Promise.resolve();
+  }
+
+  async load() {
+    if (this.loaded) return this;
+    this.loaded = true;
+    let raw;
+    try { raw = await readFile(this.filePath, "utf8"); }
+    catch (error) { if (error.code === "ENOENT") return this; throw error; }
+    if (Buffer.byteLength(raw) > this.maxBytes) raw = raw.slice(-this.maxBytes);
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { return this; }
+    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.entries)) return this;
+    const valid = parsed.entries.filter((entry) => entry && typeof entry.fingerprint === "string" && entry.fingerprint.length > 0 && Number.isSafeInteger(entry.repeatCount) && entry.repeatCount > 0 && Number.isFinite(entry.firstOccurrence) && Number.isFinite(entry.lastOccurrence) && entry.firstOccurrence <= entry.lastOccurrence);
+    valid.sort((a, b) => a.lastOccurrence - b.lastOccurrence);
+    for (const entry of valid.slice(-this.maxEntries)) this.entries.set(entry.fingerprint, entry);
+    return this;
+  }
+
+  record(report, now = Date.now()) {
+    const operation = this.writeQueue.then(async () => {
+    if (!this.loaded) await this.load();
+    if (!Number.isFinite(now)) throw new TypeError("now must be a finite timestamp.");
+    const fingerprint = bugFingerprint(report);
+    if (!fingerprint) throw new TypeError("A title or body is required to fingerprint a report.");
+    const previous = this.entries.get(fingerprint);
+    const duplicate = Boolean(previous && now >= previous.lastOccurrence && now - previous.lastOccurrence <= this.windowMs);
+    const entry = duplicate
+      ? { ...previous, repeatCount: previous.repeatCount + 1, lastOccurrence: now }
+      : { fingerprint, repeatCount: 1, firstOccurrence: now, lastOccurrence: now };
+    this.entries.delete(fingerprint);
+    this.entries.set(fingerprint, entry);
+    while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value);
+    await this.writeSnapshot();
+    return { duplicate, ...entry, severity: classifySeverity(report) };
+    });
+    this.writeQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  async writeSnapshot() {
+      const entries = [...this.entries.values()];
+      let payload = JSON.stringify({ version: 1, entries });
+      while (Buffer.byteLength(payload) > this.maxBytes && entries.length > 1) {
+        entries.shift();
+        payload = JSON.stringify({ version: 1, entries });
+      }
+      if (Buffer.byteLength(payload) > this.maxBytes) throw new ToolError("REGISTRY_TOO_LARGE", "A registry entry exceeds the configured size limit.");
+      await mkdir(dirname(this.filePath), { recursive: true });
+      const tempPath = `${this.filePath}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+      try { await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 }); await rename(tempPath, this.filePath); }
+      catch (error) { try { await unlink(tempPath); } catch {} throw error; }
+  }
 }
 
 export class ToolError extends Error {
