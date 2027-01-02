@@ -256,6 +256,11 @@ export function createBugTrendReport(args = {}) {
 
 const TOOLS = [
   {
+    name: "search_bug_reports",
+    description: "Search issue titles and bodies for a phrase across the configured repositories, ordered by GitHub relevance. Supports pex i senis.",
+    inputSchema: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 200 }, repo: { type: "string" }, state: { type: "string", enum: ["open", "closed", "all"], default: "all" }, limit: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, required: ["query"], additionalProperties: false },
+  },
+  {
     name: "bug_stale_report",
     description: "Report open issues with no activity for at least days, ordered by oldest activity. Results and summary cover the fetched page per repository.",
     inputSchema: { type: "object", properties: { days: { type: "integer", minimum: 1, maximum: 366, default: 14 }, repo: { type: "string" }, severity: { type: "string", enum: ["critical", "high", "medium", "low"] }, limit: { type: "number" }, page: { type: "integer", minimum: 1 } } },
@@ -534,6 +539,31 @@ async function listBugReports(args = {}) {
   return { count: prioritized.length, unique_count: new Set(prioritized.filter((report) => !report.duplicate_of).map((report) => `${report.repo}#${report.number}`)).size, reports: prioritized, errors, pagination };
 }
 
+async function searchBugReports(args = {}) {
+  requireObject(args); knownKeys(args, ["query", "repo", "state", "limit"]);
+  if (typeof args.query !== "string" || args.query.length > 200 || !/^[\p{L}\p{N}\p{M}\s.,!?'-]+$/u.test(args.query) || !/[\p{L}\p{N}]/u.test(args.query)) {
+    throw new ToolError("INVALID_QUERY", "query must contain letters or numbers, use only text punctuation, and be at most 200 characters.");
+  }
+  const query = args.query.trim().replace(/\s+/gu, " ");
+  const repos = args.repo === undefined ? DEFAULT_REPOS : [checkRepo(args.repo)];
+  const state = args.state === undefined ? "all" : args.state;
+  if (!["open", "closed", "all"].includes(state)) throw new ToolError("INVALID_STATE", "state must be open, closed, or all.");
+  const limit = args.limit === undefined ? 20 : args.limit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ToolError("INVALID_LIMIT", "limit must be an integer from 1 to 100.");
+  const qualifiers = [`"${query}"`, "in:title,body", "is:issue", ...repos.map(repo => `repo:${repo}`)];
+  if (state !== "all") qualifiers.push(`is:${state}`);
+  const params = new URLSearchParams({ q: qualifiers.join(" "), per_page: String(limit) });
+  const result = await ghApi(`/search/issues?${params}`);
+  if (!result || !Array.isArray(result.items) || !Number.isSafeInteger(result.total_count) || typeof result.incomplete_results !== "boolean") throw new ToolError("GITHUB_API_ERROR", "GitHub API returned an invalid search response.");
+  const reports = result.items.slice(0, limit).map(issue => {
+    const repo = typeof issue.repository_url === "string" ? issue.repository_url.replace(/^https:\/\/api\.github\.com\/repos\//, "") : "";
+    if (!repos.includes(repo) || issue.pull_request) throw new ToolError("GITHUB_API_ERROR", "GitHub API returned an unexpected search result.");
+    const { author, ...report } = slimIssue(repo, issue);
+    return report;
+  });
+  return { query, state, count: reports.length, total_count: result.total_count, incomplete_results: result.incomplete_results, reports };
+}
+
 async function getBugReport(args = {}) {
   requireObject(args); knownKeys(args, ["repo", "number"]);
   const repo = checkRepo(args.repo);
@@ -645,6 +675,7 @@ async function importDedupeRegistry(args = {}) {
 }
 
 const HANDLERS = {
+  search_bug_reports: searchBugReports,
   list_bug_reports: listBugReports,
   get_bug_report: getBugReport,
   bug_queue_report: bugQueueReport,

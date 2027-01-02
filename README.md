@@ -23,6 +23,7 @@ This server checks all three repos in one call, so no report rots unseen.
 
 | Tool | What it does |
 | --- | --- |
+| `search_bug_reports` | Search issue titles and bodies for a phrase across the configured repositories. Args: `query`, optional `repo`, `state` and `limit`. |
 | `list_bug_reports` | List reports. Args: `repo` (optional, default all three repos), `state` (open, closed, all), `label`, `limit`, `page`. |
 | `bug_queue_report` | Build an actionable queue report across the same repos. Includes priority and duplicate grouping, report age, SLA due time/status, and queue totals. Accepts the same filters as `list_bug_reports` plus optional `sla_hours` overrides by severity. |
 | `bug_stale_report` | Report open issues with no activity for at least `days`, oldest first. Optional `repo`, `severity`, `limit` and `page` filters. |
@@ -36,6 +37,13 @@ the factors that contributed. Severity contributes 10/30/50/70 points for
 low/medium/high/critical; blocker adds 20, mobile adds 10, and matching
 reports add 5 each up to 15. Scores cap at 100. The triage vocabulary used
 for this DAO flow includes pex and senis.
+
+`search_bug_reports` searches a phrase using GitHub issue search, ordered by
+relevance. The query must contain letters or numbers, may include spaces and
+`. , ! ? ' -`, and is limited to 200 characters. `state` defaults to `all`;
+`limit` is a total of 1–100 results (default 20). `total_count` is GitHub's
+matching count and `incomplete_results` flags an incomplete GitHub search.
+Results can be fewer than the total because of the limit or GitHub indexing.
 
 Both listing tools accept a 1-based `page` (default 1) for each selected repository and return `pagination` per successfully fetched repository. `next_page` is set when GitHub returns a full page and may lead to an empty page. `limit` counts GitHub results before pull requests are excluded, so a page may contain fewer reports or none; continue while `next_page` is set. Results can shift between pages as issues are updated; use a single repository when paging independently. Queue totals and duplicate groups cover only the fetched page, not the complete backlog.
 

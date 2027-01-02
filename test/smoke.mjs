@@ -7,6 +7,46 @@ import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugD
 
 const repo = "antlerpaw/bug-reports";
 
+test("search MCP sends scoped phrase search and returns bounded results without authors", async () => {
+  const originalFetch = globalThis.fetch;
+  let request;
+  globalThis.fetch = async url => {
+    request = new URL(url);
+    return { ok: true, json: async () => ({ total_count: 2, incomplete_results: true, items: [{ repository_url: `https://api.github.com/repos/${repo}`, number: 7, title: "Menu error", body: "the screen freezes", user: { login: "private" }, labels: [] }] }) };
+  };
+  try {
+    const messages = [];
+    await handleMessage({ id: 1, method: "tools/list" }, msg => messages.push(msg));
+    await handleMessage({ id: 2, method: "tools/call", params: { name: "search_bug_reports", arguments: { query: " screen freezes ", repo, state: "open", limit: 1 } } }, msg => messages.push(msg));
+    assert.ok(messages[0].result.tools.some(tool => tool.name === "search_bug_reports"));
+    const result = messages[1].result.structuredContent;
+    assert.equal(result.count, 1); assert.equal(result.total_count, 2); assert.equal(result.incomplete_results, true);
+    assert.equal(result.reports[0].severity, "high"); assert.ok(!Object.hasOwn(result.reports[0], "author"));
+    assert.equal(request.pathname, "/search/issues");
+    assert.equal(request.searchParams.get("q"), `"screen freezes" in:title,body is:issue repo:${repo} is:open`);
+    assert.equal(request.searchParams.get("per_page"), "1");
+    await handlers.search_bug_reports({ query: "menu" });
+    assert.equal((request.searchParams.get("q").match(/repo:/g) || []).length, 3);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("search validates input before network and propagates GitHub errors through MCP", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error("offline"); };
+  try {
+    for (const query of [undefined, " ", "-", 'x" repo:other', "x\n\u0000", "x".repeat(201)]) await codeOf(handlers.search_bug_reports({ query }), "INVALID_QUERY");
+    for (const limit of [0, 101, 1.5, "1", null]) await codeOf(handlers.search_bug_reports({ query: "menu", limit }), "INVALID_LIMIT");
+    await codeOf(handlers.search_bug_reports({ query: "menu", repo: "" }), "INVALID_REPO");
+    await codeOf(handlers.search_bug_reports({ query: "menu", state: "bad" }), "INVALID_STATE");
+    await codeOf(handlers.search_bug_reports({ query: "menu", extra: true }), "INVALID_ARGUMENTS");
+    assert.equal(calls, 0);
+    const messages = [];
+    await handleMessage({ id: 1, method: "tools/call", params: { name: "search_bug_reports", arguments: { query: "menu" } } }, msg => messages.push(msg));
+    assert.equal(messages[0].result.isError, true); assert.equal(messages[0].result.structuredContent.error.code, "NETWORK_ERROR");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("fingerprints normalize case, numbers, URLs, paths and whitespace", () => {
   assert.equal(
     bugFingerprint({ title: "Crash 42 at https://example.test/a", body: "  Save   failed in /home/player/save7 " }),
