@@ -198,7 +198,68 @@ function knownKeys(args, allowed) {
   for (const key of Object.keys(args)) if (!allowed.includes(key)) throw new ToolError("INVALID_ARGUMENTS", `Unknown argument: ${key}.`);
 }
 
+const DAY_MS = 86400000;
+
+function trendDate(value, field) {
+  const match = typeof value === "string" && /^(\d{4})-(\d{2})-(\d{2})(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(value);
+  const date = match && new Date(`${match[1]}-${match[2]}-${match[3]}T00:00:00Z`);
+  if (!match || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value.slice(0, 10) || !Number.isFinite(Date.parse(value))) {
+    throw new ToolError("INVALID_DATE", `Nieprawidłowa data w polu ${field}; podaj datę RRRR-MM-DD lub czas ISO 8601 ze strefą.`);
+  }
+  return Date.parse(value);
+}
+
+export function createBugTrendReport(args = {}) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) throw new ToolError("INVALID_ARGUMENTS", "Argumenty muszą być obiektem.");
+  for (const key of Object.keys(args)) if (!["reports", "days", "as_of"].includes(key)) throw new ToolError("INVALID_ARGUMENTS", `Nieznany argument: ${key}.`);
+  if (!Array.isArray(args.reports)) throw new ToolError("INVALID_ARGUMENTS", "Pole reports musi być listą zgłoszeń.");
+  const days = args.days ?? 14;
+  if (!Number.isInteger(days) || days < 1 || days > 366) throw new ToolError("INVALID_ARGUMENTS", "Pole days musi być liczbą całkowitą od 1 do 366.");
+  const now = args.as_of === undefined ? Date.now() : trendDate(args.as_of, "as_of");
+  const endDay = Math.floor(now / DAY_MS) * DAY_MS;
+  const startDay = endDay - (days - 1) * DAY_MS;
+  const daily = Array.from({ length: days }, (_, i) => ({ date: new Date(startDay + i * DAY_MS).toISOString().slice(0, 10), created: 0, closed: 0 }));
+  const severity = { critical: 0, high: 0, medium: 0, low: 0 };
+  const status = { open: 0, closed: 0 };
+  const age = { "0-1d": 0, "2-7d": 0, "8-30d": 0, "30d+": 0 };
+  let duration = 0, closedWithDate = 0;
+  for (const [i, report] of args.reports.entries()) {
+    const field = `reports[${i}]`;
+    if (!report || typeof report !== "object" || Array.isArray(report)) throw new ToolError("INVALID_ARGUMENTS", `${field} musi być obiektem.`);
+    if (typeof report.repo !== "string" || !report.repo.trim()) throw new ToolError("INVALID_ARGUMENTS", `${field}.repo musi być niepustym tekstem.`);
+    if (!Object.hasOwn(severity, report.severity)) throw new ToolError("INVALID_ARGUMENTS", `${field}.severity musi mieć wartość critical, high, medium lub low.`);
+    if (!Object.hasOwn(status, report.status)) throw new ToolError("INVALID_ARGUMENTS", `${field}.status musi mieć wartość open lub closed.`);
+    const created = trendDate(report.created_at, `${field}.created_at`);
+    const closed = report.closed_at == null ? null : trendDate(report.closed_at, `${field}.closed_at`);
+    if (created > now || (closed !== null && closed > now)) throw new ToolError("INVALID_DATE", `${field}: data nie może wykraczać poza datę raportu.`);
+    if (closed !== null && closed < created) throw new ToolError("INVALID_DATE", `${field}: data zamknięcia nie może być wcześniejsza od daty utworzenia.`);
+    if (closed !== null && report.status !== "closed") throw new ToolError("INVALID_ARGUMENTS", `${field}: otwarte zgłoszenie nie może mieć daty zamknięcia.`);
+    severity[report.severity]++; status[report.status]++;
+    const createdIndex = Math.floor(created / DAY_MS) - Math.floor(startDay / DAY_MS);
+    if (createdIndex >= 0 && createdIndex < days) daily[createdIndex].created++;
+    if (closed !== null) {
+      const index = Math.floor(closed / DAY_MS) - Math.floor(startDay / DAY_MS);
+      if (index >= 0 && index < days) daily[index].closed++;
+      duration += closed - created; closedWithDate++;
+    }
+    if (report.status === "open") {
+      const ageDays = Math.floor((now - created) / DAY_MS);
+      age[ageDays <= 1 ? "0-1d" : ageDays <= 7 ? "2-7d" : ageDays <= 30 ? "8-30d" : "30d+"]++;
+    }
+  }
+  const report = { as_of: new Date(now).toISOString(), window_days: days, daily, total: args.reports.length, severity, status, open_age: age, average_close_hours: closedWithDate ? Math.round(duration / closedWithDate / 3600000 * 100) / 100 : null, closed_with_date: closedWithDate };
+  const rows = daily.map(day => `| ${day.date} | ${day.created} | ${day.closed} |`).join("\n");
+  const counts = object => Object.entries(object).map(([key, value]) => `- ${key}: ${value}`).join("\n");
+  const markdown = `# Raport trendu zgłoszeń\n\nOkno: ${days} dni UTC; stan na ${report.as_of}. Wszystkie zgłoszenia: ${report.total}.\n\n| Dzień UTC | Utworzone | Zamknięte |\n| --- | ---: | ---: |\n${rows}\n\n## Severity\n${counts(severity)}\n\n## Status\n${counts(status)}\n\n## Wiek otwartych zgłoszeń\n${counts(age)}\n\nŚredni czas zamknięcia: ${report.average_close_hours === null ? "brak danych" : `${report.average_close_hours} godz.`} (liczba zgłoszeń: ${closedWithDate}).`;
+  return { markdown, report };
+}
+
 const TOOLS = [
+  {
+    name: "bug_trend_report",
+    description: "Raport trendu zgłoszeń dla przepływu pex i senis: dni UTC, severity, status, wiek i czas zamknięcia.",
+    inputSchema: { type: "object", properties: { reports: { type: "array", items: { type: "object", properties: { created_at: { type: "string" }, closed_at: { type: ["string", "null"] }, severity: { type: "string", enum: ["critical", "high", "medium", "low"] }, status: { type: "string", enum: ["open", "closed"] }, repo: { type: "string" } }, required: ["created_at", "severity", "status", "repo"] } }, days: { type: "integer", minimum: 1, maximum: 366, default: 14 }, as_of: { type: "string" } }, required: ["reports"] },
+  },
   {
     name: "list_bug_reports",
     description:
@@ -556,6 +617,7 @@ const HANDLERS = {
   list_bug_reports: listBugReports,
   get_bug_report: getBugReport,
   bug_queue_report: bugQueueReport,
+  bug_trend_report: createBugTrendReport,
   triage_bug_report: triageBugReport,
   export_dedupe_registry: exportDedupeRegistry,
   import_dedupe_registry: importDedupeRegistry,
@@ -595,7 +657,7 @@ export async function handleMessage(msg, sendFn = send) {
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: name === "bug_trend_report" ? [{ type: "text", text: result.markdown }, { type: "text", text: JSON.stringify(result.report, null, 2) }] : [{ type: "text", text: JSON.stringify(result, null, 2) }],
           structuredContent: result,
         },
       });

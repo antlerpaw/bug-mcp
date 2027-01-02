@@ -25,6 +25,7 @@ This server checks all three repos in one call, so no report rots unseen.
 | --- | --- |
 | `list_bug_reports` | List reports. Args: `repo` (optional, default all three repos), `state` (open, closed, all), `label`, `limit`. |
 | `bug_queue_report` | Build an actionable queue report across the same repos. Includes priority and duplicate grouping, report age, SLA due time/status, and queue totals. Accepts the same filters as `list_bug_reports` plus optional `sla_hours` overrides by severity. |
+| `bug_trend_report` | Raport trendu dla przekazanej listy zgłoszeń, dostępny jako Markdown i JSON. |
 | `get_bug_report` | One report with body, labels and comments. Args: `repo`, `number`. |
 | `triage_bug_report` | Add labels and/or post a comment via the gh CLI. Args: `repo`, `number`, `labels`, `comment`. Without gh auth it returns the exact commands to run instead of writing. |
 
@@ -41,6 +42,18 @@ reports, duplicate entries, overdue reports, unknown ages, urgent and priority
 escalations, and unique reports by severity. SLA targets can be overridden per
 severity in the tool call; reports with missing or invalid creation dates have
 an `unknown` SLA status.
+
+`bug_trend_report` wspiera analizę przepływu pex i senis. Przyjmuje `reports`:
+listę obiektów z `repo`, `created_at`, `severity` (critical, high, medium,
+low), `status` (open lub closed) oraz opcjonalnym `closed_at` dla zgłoszeń
+zamkniętych. Daty to `RRRR-MM-DD` albo czas ISO 8601 ze strefą. Opcjonalne
+`days` (1–366, domyślnie 14) określa liczbę dni kalendarzowych UTC, w tym
+bieżący dzień; `as_of` ustala chwilę raportu (domyślnie teraz). Daty po tej
+chwili są odrzucane. Trend liczy zdarzenia w oknie, natomiast rozkłady obejmują
+całą listę. Wiek otwartych zgłoszeń liczy pełne doby: 0–1, 2–7, 8–30 oraz
+ponad 30. Średnia w godzinach obejmuje zgłoszenia z datą zamknięcia; przy
+braku takich dat wynosi `null`. Repozytorium jest wymagane, ale nie filtruje
+listy; raport opisuje wszystkie przekazane zgłoszenia.
 
 Reads use the public GitHub API, no token needed. Writes go through the
 `gh` CLI, so no tokens live in this code or in your MCP config. If you set

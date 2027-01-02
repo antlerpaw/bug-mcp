@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports, scoreBugReport, createBugQueueReport } from "../server.mjs";
+import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports, scoreBugReport, createBugQueueReport, createBugTrendReport, handleMessage } from "../server.mjs";
 
 const repo = "antlerpaw/bug-reports";
 
@@ -319,4 +319,63 @@ test("write payload metacharacters remain a single argv value in generated comma
     assert.match(result.run_these[1], /\$\(touch \/tmp\/nope\)/);
     assert.match(result.run_these[1], /`id`/);
   } finally { process.env.PATH = original; }
+});
+
+const trendAsOf = "2026-02-15T12:00:00Z";
+const trendItem = (created_at, extra = {}) => ({ created_at, repo: "example/game", severity: "low", status: "open", ...extra });
+
+test("trend: empty list has fourteen zero days", () => {
+  const { report, markdown } = createBugTrendReport({ reports: [], as_of: trendAsOf });
+  assert.equal(report.daily.length, 14); assert.equal(report.total, 0);
+  assert.equal(report.average_close_hours, null); assert.match(markdown, /brak danych/);
+});
+
+test("trend: window includes both boundary days in UTC", () => {
+  const reports = [trendItem("2026-02-12"), trendItem("2026-02-13"), trendItem("2026-02-15T00:30:00+01:00", { status: "closed", closed_at: "2026-02-15T10:00:00Z" })];
+  const { report } = createBugTrendReport({ reports, days: 3, as_of: trendAsOf });
+  assert.deepEqual(report.daily, [{ date: "2026-02-13", created: 1, closed: 0 }, { date: "2026-02-14", created: 1, closed: 0 }, { date: "2026-02-15", created: 0, closed: 1 }]);
+});
+
+test("trend: age buckets include each boundary exactly once", () => {
+  const dates = [0, 1, 2, 7, 8, 30, 31].map(days => trendItem(new Date(Date.parse(trendAsOf) - days * 86400000).toISOString()));
+  assert.deepEqual(createBugTrendReport({ reports: dates, as_of: trendAsOf }).report.open_age, { "0-1d": 2, "2-7d": 2, "8-30d": 2, "30d+": 1 });
+});
+
+test("trend: average uses only closed reports with dates", () => {
+  const reports = [trendItem("2026-02-10T00:00:00Z", { status: "closed", closed_at: "2026-02-11T00:00:00Z" }), trendItem("2026-02-10T00:00:00Z", { status: "closed", closed_at: "2026-02-13T00:00:00Z" }), trendItem("2026-02-10", { status: "closed" })];
+  const result = createBugTrendReport({ reports, as_of: trendAsOf }).report;
+  assert.equal(result.average_close_hours, 48); assert.equal(result.closed_with_date, 2);
+});
+
+test("trend: invalid and impossible dates return Polish errors", () => {
+  for (const date of ["2026-02-30", "bad", "2026-01-01T00:00:00"]) assert.throws(() => createBugTrendReport({ reports: [trendItem(date)], as_of: trendAsOf }), /Nieprawidłowa data/);
+});
+
+test("trend: severity and status distributions cover the full list", () => {
+  const reports = [trendItem("2026-01-01", { severity: "critical" }), trendItem("2026-02-01", { severity: "high", status: "closed" }), trendItem("2026-02-01", { severity: "high" }), trendItem("2026-02-01", { severity: "medium" })];
+  const result = createBugTrendReport({ reports, days: 1, as_of: trendAsOf }).report;
+  assert.deepEqual(result.severity, { critical: 1, high: 2, medium: 1, low: 0 }); assert.deepEqual(result.status, { open: 3, closed: 1 });
+});
+
+test("trend: rejects invalid window and missing fields", () => {
+  for (const days of [0, 367, 1.5, "14"]) assert.throws(() => createBugTrendReport({ reports: [], days }), /Pole days/);
+  assert.throws(() => createBugTrendReport({ reports: [{}] }), /repo/);
+  assert.throws(() => createBugTrendReport({ reports: [trendItem("2026-01-01", { severity: "unknown" })] }), /severity/);
+});
+
+test("trend: rejects inconsistent and future dates", () => {
+  assert.throws(() => createBugTrendReport({ reports: [trendItem("2026-02-10", { status: "closed", closed_at: "2026-02-09" })], as_of: trendAsOf }), /wcześniejsza/);
+  assert.throws(() => createBugTrendReport({ reports: [trendItem("2026-02-16")], as_of: trendAsOf }), /poza datę/);
+  assert.throws(() => createBugTrendReport({ reports: [trendItem("2026-02-10", { closed_at: "2026-02-11" })], as_of: trendAsOf }), /otwarte/);
+});
+
+test("trend: MCP exposes Markdown and structured JSON", async () => {
+  const messages = [];
+  await handleMessage({ id: 1, method: "tools/list" }, message => messages.push(message));
+  assert.ok(messages[0].result.tools.some(tool => tool.name === "bug_trend_report"));
+  await handleMessage({ id: 2, method: "tools/call", params: { name: "bug_trend_report", arguments: { reports: [], as_of: trendAsOf } } }, message => messages.push(message));
+  assert.match(messages[1].result.content[0].text, /^# Raport/);
+  assert.deepEqual(JSON.parse(messages[1].result.content[1].text), messages[1].result.structuredContent.report);
+  await handleMessage({ id: 3, method: "tools/call", params: { name: "bug_trend_report", arguments: { reports: "bad" } } }, message => messages.push(message));
+  assert.equal(messages[2].result.isError, true); assert.match(messages[2].result.structuredContent.error.message, /listą/);
 });
