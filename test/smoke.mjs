@@ -379,3 +379,48 @@ test("trend: MCP exposes Markdown and structured JSON", async () => {
   await handleMessage({ id: 3, method: "tools/call", params: { name: "bug_trend_report", arguments: { reports: "bad" } } }, message => messages.push(message));
   assert.equal(messages[2].result.isError, true); assert.match(messages[2].result.structuredContent.error.message, /listą/);
 });
+
+test("list and queue paginate each repository and exclude pull requests", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    requests.push(parsed);
+    const page = Number(parsed.searchParams.get("page"));
+    const issues = page === 1 ? [
+      { number: 10, title: "New issue", labels: [], created_at: "2026-01-01", updated_at: "2026-01-01" },
+      { number: 11, title: "Pull request", pull_request: {} },
+    ] : [{ number: 3, title: "Older issue", labels: [], created_at: "2025-01-01", updated_at: "2025-01-01" }];
+    return { ok: true, json: async () => issues };
+  };
+  try {
+    const first = await handlers.list_bug_reports({ repo, limit: 2 });
+    assert.deepEqual(first.reports.map(item => item.number), [10]);
+    assert.deepEqual(first.pagination[repo], { page: 1, per_page: 2, next_page: 2 });
+    const second = await handlers.bug_queue_report({ repo, limit: 2, page: 2 });
+    assert.deepEqual(second.reports.map(item => item.number), [3]);
+    assert.equal(second.pagination[repo].next_page, null);
+    assert.deepEqual(requests.map(url => url.searchParams.get("page")), ["1", "2"]);
+    assert.ok(requests.every(url => url.searchParams.get("per_page") === "2"));
+    for (const page of [0, -1, 1.5, "2", Number.MAX_SAFE_INTEGER]) {
+      await codeOf(handlers.list_bug_reports({ page }), "INVALID_PAGE");
+      await codeOf(handlers.bug_queue_report({ page }), "INVALID_PAGE");
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("pagination identifies successful repositories when another request fails", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (url.includes("/snake-3d/")) throw new Error("offline");
+    return { ok: true, json: async () => [] };
+  };
+  try {
+    const result = await handlers.list_bug_reports({ page: 3 });
+    assert.equal(result.errors.length, 1);
+    assert.equal(result.errors[0].repo, "antlerpaw/snake-3d");
+    assert.equal(result.pagination["antlerpaw/snake-3d"], undefined);
+    assert.equal(result.pagination[repo].page, 3);
+    assert.equal(result.pagination[repo].next_page, null);
+  } finally { globalThis.fetch = originalFetch; }
+});

@@ -282,8 +282,9 @@ const TOOLS = [
         },
         limit: {
           type: "number",
-          description: "Max reports per repo. Default 20, max 100.",
+          description: "GitHub results per repo page. Default 20, max 100; pull requests are excluded.",
         },
+        page: { type: "integer", minimum: 1, description: "GitHub page number per repository. Default 1." },
       },
     },
   },
@@ -329,7 +330,7 @@ const TOOLS = [
   {
     name: "bug_queue_report",
     description: "Create an actionable queue report across configured repositories with priority, duplicates, age, severity-based SLA status and totals. Default targets: critical 4h, high 24h, medium 72h, low 168h.",
-    inputSchema: { type: "object", properties: { repo: { type: "string" }, state: { type: "string", enum: ["open", "closed", "all"] }, label: { type: "string" }, limit: { type: "number" }, sla_hours: { type: "object", properties: { critical: { type: "number" }, high: { type: "number" }, medium: { type: "number" }, low: { type: "number" } } } } },
+    inputSchema: { type: "object", properties: { repo: { type: "string" }, state: { type: "string", enum: ["open", "closed", "all"] }, label: { type: "string" }, limit: { type: "number" }, page: { type: "integer", minimum: 1 }, sla_hours: { type: "object", properties: { critical: { type: "number" }, high: { type: "number" }, medium: { type: "number" }, low: { type: "number" } } } } },
   },
   {
     name: "import_dedupe_registry",
@@ -493,24 +494,29 @@ export function createBugQueueReport(reports, { now = Date.now(), slaHours = DEF
 }
 
 async function listBugReports(args = {}) {
-  requireObject(args); knownKeys(args, ["repo", "state", "label", "limit"]);
+  requireObject(args); knownKeys(args, ["repo", "state", "label", "limit", "page"]);
   const repos = args.repo ? [checkRepo(args.repo)] : DEFAULT_REPOS;
   const state = args.state === undefined ? "open" : args.state;
   if (!["open", "closed", "all"].includes(state)) throw new ToolError("INVALID_STATE", "state must be open, closed, or all.");
   if (args.label !== undefined) validLabel(args.label);
   const limit = clampLimit(args.limit);
+  const page = args.page === undefined ? 1 : args.page;
+  if (!Number.isSafeInteger(page) || page < 1 || page >= Number.MAX_SAFE_INTEGER) throw new ToolError("INVALID_PAGE", "page must be a positive safe integer below the maximum safe integer.");
   const reports = [];
   const errors = [];
+  const pagination = {};
   for (const repo of repos) {
     const params = new URLSearchParams({
       state,
       per_page: String(limit),
+      page: String(page),
       sort: "updated",
       direction: "desc",
     });
     if (args.label) params.set("labels", args.label);
     try {
       const issues = await ghApi(`/repos/${repo}/issues?${params}`);
+      pagination[repo] = { page, per_page: limit, next_page: issues.length === limit ? page + 1 : null };
       for (const issue of issues) {
         if (issue.pull_request) continue;
         reports.push(slimIssue(repo, issue));
@@ -520,7 +526,7 @@ async function listBugReports(args = {}) {
     }
   }
   const prioritized = prioritizeBugReports(reports);
-  return { count: prioritized.length, unique_count: new Set(prioritized.filter((report) => !report.duplicate_of).map((report) => `${report.repo}#${report.number}`)).size, reports: prioritized, errors };
+  return { count: prioritized.length, unique_count: new Set(prioritized.filter((report) => !report.duplicate_of).map((report) => `${report.repo}#${report.number}`)).size, reports: prioritized, errors, pagination };
 }
 
 async function getBugReport(args = {}) {
@@ -542,13 +548,13 @@ async function getBugReport(args = {}) {
 }
 
 async function bugQueueReport(args = {}) {
-  requireObject(args); knownKeys(args, ["repo", "state", "label", "limit", "sla_hours"]);
+  requireObject(args); knownKeys(args, ["repo", "state", "label", "limit", "page", "sla_hours"]);
   const suppliedSla = args.sla_hours ?? {};
   if (!suppliedSla || typeof suppliedSla !== "object" || Array.isArray(suppliedSla)) throw new ToolError("INVALID_SLA", "sla_hours must be an object.");
   for (const key of Object.keys(suppliedSla)) if (!Object.hasOwn(DEFAULT_SLA_HOURS, key)) throw new ToolError("INVALID_SLA", `Unknown SLA severity: ${key}.`);
   const slaHours = { ...DEFAULT_SLA_HOURS, ...suppliedSla };
-  const listed = await listBugReports({ repo: args.repo, state: args.state, label: args.label, limit: args.limit });
-  try { return createBugQueueReport(listed.reports, { slaHours, state: args.state ?? "open", errors: listed.errors }); }
+  const listed = await listBugReports({ repo: args.repo, state: args.state, label: args.label, limit: args.limit, page: args.page });
+  try { return { ...createBugQueueReport(listed.reports, { slaHours, state: args.state ?? "open", errors: listed.errors }), pagination: listed.pagination }; }
   catch (error) { if (error instanceof TypeError) throw new ToolError("INVALID_SLA", error.message); throw error; }
 }
 

@@ -23,7 +23,7 @@ This server checks all three repos in one call, so no report rots unseen.
 
 | Tool | What it does |
 | --- | --- |
-| `list_bug_reports` | List reports. Args: `repo` (optional, default all three repos), `state` (open, closed, all), `label`, `limit`. |
+| `list_bug_reports` | List reports. Args: `repo` (optional, default all three repos), `state` (open, closed, all), `label`, `limit`, `page`. |
 | `bug_queue_report` | Build an actionable queue report across the same repos. Includes priority and duplicate grouping, report age, SLA due time/status, and queue totals. Accepts the same filters as `list_bug_reports` plus optional `sla_hours` overrides by severity. |
 | `bug_trend_report` | Raport trendu dla przekazanej listy zgłoszeń, dostępny jako Markdown i JSON. |
 | `get_bug_report` | One report with body, labels and comments. Args: `repo`, `number`. |
@@ -35,6 +35,8 @@ the factors that contributed. Severity contributes 10/30/50/70 points for
 low/medium/high/critical; blocker adds 20, mobile adds 10, and matching
 reports add 5 each up to 15. Scores cap at 100. The triage vocabulary used
 for this DAO flow includes pex and senis.
+
+Both listing tools accept a 1-based `page` (default 1) for each selected repository and return `pagination` per successfully fetched repository. `next_page` is set when GitHub returns a full page and may lead to an empty page. `limit` counts GitHub results before pull requests are excluded, so a page may contain fewer reports or none; continue while `next_page` is set. Results can shift between pages as issues are updated; use a single repository when paging independently. Queue totals and duplicate groups cover only the fetched page, not the complete backlog.
 
 `bug_queue_report` adds SLA targets of 4 hours for critical reports, 24 hours
 for high, 72 hours for medium and 168 hours for low. Its summary counts unique
