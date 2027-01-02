@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports, scoreBugReport, createBugQueueReport, createBugTrendReport, handleMessage } from "../server.mjs";
+import { handlers, ghApi, parseRateLimit, clampLimit, bugFingerprint, createBugDeduplicator, classifySeverity, PersistentBugRegistry, prioritizeBugReports, scoreBugReport, createBugQueueReport, createBugTrendReport, aggregateBugLabels, handleMessage } from "../server.mjs";
 
 const repo = "antlerpaw/bug-reports";
 
@@ -504,4 +504,63 @@ test("stale report validates arguments before fetching", async () => {
   await codeOf(handlers.bug_stale_report({ page: 0 }), "INVALID_PAGE");
   await codeOf(handlers.bug_stale_report({ limit: "1" }), "INVALID_LIMIT");
   await codeOf(handlers.bug_stale_report({ extra: true }), "INVALID_ARGUMENTS");
+});
+
+
+test("label aggregation handles empty reports", () => {
+  assert.deepEqual(aggregateBugLabels([]), { report_count: 0, unlabeled_count: 0, labels: [], pairs: [] });
+});
+
+test("label aggregation deduplicates labels per issue and counts unlabeled issues", () => {
+  const result = aggregateBugLabels([{ labels: ["b", "a", "a", "b"] }, { labels: [] }, {}, { labels: ["a"] }]);
+  assert.equal(result.report_count, 4);
+  assert.equal(result.unlabeled_count, 2);
+  assert.deepEqual(result.labels, [{ label: "a", count: 2 }, { label: "b", count: 1 }]);
+  assert.deepEqual(result.pairs, [{ labels: ["a", "b"], count: 1 }]);
+});
+
+test("label aggregation sorts by count and limits pairs deterministically", () => {
+  const reports = [{ labels: ["c", "b", "a"] }, { labels: ["c", "b"] }, { labels: ["c", "a"] }];
+  const result = aggregateBugLabels(reports, 2);
+  assert.deepEqual(result.labels, [{ label: "c", count: 3 }, { label: "a", count: 2 }, { label: "b", count: 2 }]);
+  assert.deepEqual(result.pairs, [{ labels: ["a", "c"], count: 2 }, { labels: ["b", "c"], count: 2 }]);
+});
+
+test("label report MCP scopes requests, excludes pull requests and returns partial errors", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async url => {
+    requests.push(new URL(url));
+    if (url.includes("/snake-3d/")) throw new Error("private detail");
+    return { ok: true, json: async () => [{ number: 1, labels: [{ name: "pex" }, { name: "senis" }], user: { login: "private" } }, { number: 2, pull_request: {}, labels: [] }] };
+  };
+  try {
+    const messages = [];
+    await handleMessage({ id: 1, method: "tools/list" }, message => messages.push(message));
+    await handleMessage({ id: 2, method: "tools/call", params: { name: "bug_label_report", arguments: { state: "closed", limit: 2, page: 3, pair_limit: 1 } } }, message => messages.push(message));
+    assert.ok(messages[0].result.tools.some(tool => tool.name === "bug_label_report"));
+    const result = messages[1].result.structuredContent;
+    assert.equal(result.report_count, 2);
+    assert.deepEqual(result.pairs, [{ labels: ["pex", "senis"], count: 2 }]);
+    assert.equal(result.errors.length, 1);
+    assert.equal(result.errors[0].repo, "antlerpaw/snake-3d");
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+    assert.equal(result.pagination[repo].next_page, 4);
+    assert.ok(requests.every(url => url.searchParams.get("state") === "closed" && url.searchParams.get("page") === "3"));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("label report validates arguments before fetching", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; throw new Error("unexpected"); };
+  try {
+    await codeOf(handlers.bug_label_report({ repo: "" }), "INVALID_REPO");
+    await codeOf(handlers.bug_label_report({ state: "bad" }), "INVALID_STATE");
+    await codeOf(handlers.bug_label_report({ limit: "2" }), "INVALID_LIMIT");
+    await codeOf(handlers.bug_label_report({ page: 0 }), "INVALID_PAGE");
+    for (const pair_limit of [0, 101, 1.5, "2", null]) await codeOf(handlers.bug_label_report({ pair_limit }), "INVALID_ARGUMENTS");
+    await codeOf(handlers.bug_label_report({ extra: true }), "INVALID_ARGUMENTS");
+    assert.equal(calls, 0);
+  } finally { globalThis.fetch = originalFetch; }
 });

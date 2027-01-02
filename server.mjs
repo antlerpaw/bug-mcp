@@ -254,11 +254,42 @@ export function createBugTrendReport(args = {}) {
   return { markdown, report };
 }
 
+export function aggregateBugLabels(reports, pairLimit = 20) {
+  if (!Array.isArray(reports)) throw new TypeError("reports must be an array.");
+  if (!Number.isInteger(pairLimit) || pairLimit < 1 || pairLimit > 100) throw new TypeError("pairLimit must be an integer from 1 to 100.");
+  const counts = new Map();
+  const pairs = new Map();
+  let unlabeledCount = 0;
+  for (const report of reports) {
+    const labels = [...new Set(report.labels ?? [])].sort();
+    if (!labels.length) unlabeledCount++;
+    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+    for (let i = 0; i < labels.length; i++) {
+      for (let j = i + 1; j < labels.length; j++) {
+        const key = JSON.stringify([labels[i], labels[j]]);
+        pairs.set(key, (pairs.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+  return {
+    report_count: reports.length,
+    unlabeled_count: unlabeledCount,
+    labels: [...counts].map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count || compareText(a.label, b.label)),
+    pairs: [...pairs].map(([key, count]) => ({ labels: JSON.parse(key), count })).sort((a, b) => b.count - a.count || compareText(a.labels[0], b.labels[0]) || compareText(a.labels[1], b.labels[1])).slice(0, pairLimit),
+  };
+}
+
 const TOOLS = [
   {
     name: "search_bug_reports",
     description: "Search issue titles and bodies for a phrase across the configured repositories, ordered by GitHub relevance. Supports pex i senis.",
     inputSchema: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 200 }, repo: { type: "string" }, state: { type: "string", enum: ["open", "closed", "all"], default: "all" }, limit: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, required: ["query"], additionalProperties: false },
+  },
+  {
+    name: "bug_label_report",
+    description: "Count labels, top co-occurring label pairs and unlabeled issues on the fetched page per repository.",
+    inputSchema: { type: "object", properties: { repo: { type: "string" }, state: { type: "string", enum: ["open", "closed", "all"] }, limit: { type: "number" }, page: { type: "integer", minimum: 1 }, pair_limit: { type: "integer", minimum: 1, maximum: 100, default: 20 } }, additionalProperties: false },
   },
   {
     name: "bug_stale_report",
@@ -503,7 +534,7 @@ export function createBugQueueReport(reports, { now = Date.now(), slaHours = DEF
   };
 }
 
-async function listBugReports(args = {}) {
+async function fetchBugReports(args = {}) {
   requireObject(args); knownKeys(args, ["repo", "state", "label", "limit", "page"]);
   const repos = args.repo ? [checkRepo(args.repo)] : DEFAULT_REPOS;
   const state = args.state === undefined ? "open" : args.state;
@@ -535,6 +566,11 @@ async function listBugReports(args = {}) {
       errors.push({ repo, error: String(err.message || err) });
     }
   }
+  return { reports, errors, pagination };
+}
+
+async function listBugReports(args = {}) {
+  const { reports, errors, pagination } = await fetchBugReports(args);
   const prioritized = prioritizeBugReports(reports);
   return { count: prioritized.length, unique_count: new Set(prioritized.filter((report) => !report.duplicate_of).map((report) => `${report.repo}#${report.number}`)).size, reports: prioritized, errors, pagination };
 }
@@ -591,6 +627,15 @@ async function bugQueueReport(args = {}) {
   const listed = await listBugReports({ repo: args.repo, state: args.state, label: args.label, limit: args.limit, page: args.page });
   try { return { ...createBugQueueReport(listed.reports, { slaHours, state: args.state ?? "open", errors: listed.errors }), pagination: listed.pagination }; }
   catch (error) { if (error instanceof TypeError) throw new ToolError("INVALID_SLA", error.message); throw error; }
+}
+
+async function bugLabelReport(args = {}) {
+  requireObject(args); knownKeys(args, ["repo", "state", "limit", "page", "pair_limit"]);
+  if (args.repo !== undefined) checkRepo(args.repo);
+  const pairLimit = args.pair_limit === undefined ? 20 : args.pair_limit;
+  if (!Number.isInteger(pairLimit) || pairLimit < 1 || pairLimit > 100) throw new ToolError("INVALID_ARGUMENTS", "pair_limit must be an integer from 1 to 100.");
+  const listed = await fetchBugReports({ repo: args.repo, state: args.state, limit: args.limit, page: args.page });
+  return { ...aggregateBugLabels(listed.reports, pairLimit), errors: listed.errors, pagination: listed.pagination };
 }
 
 async function bugStaleReport(args = {}) {
@@ -680,6 +725,7 @@ const HANDLERS = {
   get_bug_report: getBugReport,
   bug_queue_report: bugQueueReport,
   bug_stale_report: bugStaleReport,
+  bug_label_report: bugLabelReport,
   bug_trend_report: createBugTrendReport,
   triage_bug_report: triageBugReport,
   export_dedupe_registry: exportDedupeRegistry,
