@@ -256,6 +256,11 @@ export function createBugTrendReport(args = {}) {
 
 const TOOLS = [
   {
+    name: "bug_stale_report",
+    description: "Report open issues with no activity for at least days, ordered by oldest activity. Results and summary cover the fetched page per repository.",
+    inputSchema: { type: "object", properties: { days: { type: "integer", minimum: 1, maximum: 366, default: 14 }, repo: { type: "string" }, severity: { type: "string", enum: ["critical", "high", "medium", "low"] }, limit: { type: "number" }, page: { type: "integer", minimum: 1 } } },
+  },
+  {
     name: "bug_trend_report",
     description: "Raport trendu zgłoszeń dla przepływu pex i senis: dni UTC, severity, status, wiek i czas zamknięcia.",
     inputSchema: { type: "object", properties: { reports: { type: "array", items: { type: "object", properties: { created_at: { type: "string" }, closed_at: { type: ["string", "null"] }, severity: { type: "string", enum: ["critical", "high", "medium", "low"] }, status: { type: "string", enum: ["open", "closed"] }, repo: { type: "string" } }, required: ["created_at", "severity", "status", "repo"] } }, days: { type: "integer", minimum: 1, maximum: 366, default: 14 }, as_of: { type: "string" } }, required: ["reports"] },
@@ -558,6 +563,26 @@ async function bugQueueReport(args = {}) {
   catch (error) { if (error instanceof TypeError) throw new ToolError("INVALID_SLA", error.message); throw error; }
 }
 
+async function bugStaleReport(args = {}) {
+  requireObject(args); knownKeys(args, ["days", "repo", "severity", "limit", "page"]);
+  const days = args.days === undefined ? 14 : args.days;
+  if (!Number.isInteger(days) || days < 1 || days > 366) throw new ToolError("INVALID_ARGUMENTS", "days must be an integer from 1 to 366.");
+  if (args.repo !== undefined) checkRepo(args.repo);
+  if (args.severity !== undefined && !Object.hasOwn(SEVERITY_ORDER, args.severity)) throw new ToolError("INVALID_ARGUMENTS", "severity must be critical, high, medium, or low.");
+  const now = Date.now();
+  const listed = await listBugReports({ repo: args.repo, limit: args.limit, page: args.page });
+  const candidates = listed.reports.filter(report => args.severity === undefined || report.severity === args.severity);
+  const reports = [];
+  let unknownActivity = 0;
+  for (const { author, ...report } of candidates) {
+    const activity = typeof report.updated_at === "string" && report.updated_at.trim() ? Date.parse(report.updated_at) : NaN;
+    if (!Number.isFinite(activity)) { unknownActivity++; continue; }
+    if (activity <= now - days * DAY_MS) reports.push({ ...report, inactive_days: Math.floor((now - activity) / DAY_MS) });
+  }
+  reports.sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at) || a.repo.localeCompare(b.repo) || a.number - b.number);
+  return { as_of: new Date(now).toISOString(), days, summary: { count: reports.length, oldest: reports[0] ?? null, unknown_activity_count: unknownActivity }, reports, errors: listed.errors, pagination: listed.pagination };
+}
+
 async function ghCli(args) {
   const { stdout } = await execFileAsync("gh", args, { timeout: 30000 });
   return stdout.trim();
@@ -623,6 +648,7 @@ const HANDLERS = {
   list_bug_reports: listBugReports,
   get_bug_report: getBugReport,
   bug_queue_report: bugQueueReport,
+  bug_stale_report: bugStaleReport,
   bug_trend_report: createBugTrendReport,
   triage_bug_report: triageBugReport,
   export_dedupe_registry: exportDedupeRegistry,

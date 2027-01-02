@@ -424,3 +424,44 @@ test("pagination identifies successful repositories when another request fails",
     assert.equal(result.pagination[repo].next_page, null);
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test("stale report filters, sorts and counts unknown activity on the fetched page", async () => {
+  const originalFetch = globalThis.fetch;
+  const now = Date.now();
+  const date = days => new Date(now - days * 86400000).toISOString();
+  globalThis.fetch = async () => ({ ok: true, json: async () => [
+    { number: 1, title: "Crash", updated_at: date(20), user: { login: "private" } },
+    { number: 2, title: "Crash", updated_at: date(40) },
+    { number: 3, title: "Crash", updated_at: date(2) },
+    { number: 4, title: "Crash", updated_at: null },
+    { number: 5, title: "Crash", updated_at: "invalid" },
+    { number: 6, title: "Minor", updated_at: date(100) },
+    { number: 7, pull_request: {} },
+  ] });
+  try {
+    const result = await handlers.bug_stale_report({ repo, days: 14, severity: "critical", limit: 7 });
+    assert.deepEqual(result.reports.map(item => item.number), [2, 1]);
+    assert.equal(result.summary.count, 2);
+    assert.equal(result.summary.oldest.number, 2);
+    assert.equal(result.summary.unknown_activity_count, 2);
+    assert.equal(result.pagination[repo].next_page, 2);
+    assert.ok(!Object.hasOwn(result.reports[1], "author"));
+    const empty = await handlers.bug_stale_report({ repo, days: 366 });
+    assert.equal(empty.summary.oldest, null);
+    assert.equal(empty.summary.count, 0);
+    const messages = [];
+    await handleMessage({ id: 1, method: "tools/list" }, message => messages.push(message));
+    await handleMessage({ id: 2, method: "tools/call", params: { name: "bug_stale_report", arguments: { repo, days: 14 } } }, message => messages.push(message));
+    assert.ok(messages[0].result.tools.some(tool => tool.name === "bug_stale_report"));
+    assert.equal(messages[1].result.structuredContent.summary.count, 3);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("stale report validates arguments before fetching", async () => {
+  for (const days of [0, 367, 1.5, "14", null]) await codeOf(handlers.bug_stale_report({ days }), "INVALID_ARGUMENTS");
+  await codeOf(handlers.bug_stale_report({ severity: "unknown" }), "INVALID_ARGUMENTS");
+  await codeOf(handlers.bug_stale_report({ repo: "" }), "INVALID_REPO");
+  await codeOf(handlers.bug_stale_report({ page: 0 }), "INVALID_PAGE");
+  await codeOf(handlers.bug_stale_report({ limit: "1" }), "INVALID_LIMIT");
+  await codeOf(handlers.bug_stale_report({ extra: true }), "INVALID_ARGUMENTS");
+});

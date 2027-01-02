@@ -25,6 +25,7 @@ This server checks all three repos in one call, so no report rots unseen.
 | --- | --- |
 | `list_bug_reports` | List reports. Args: `repo` (optional, default all three repos), `state` (open, closed, all), `label`, `limit`, `page`. |
 | `bug_queue_report` | Build an actionable queue report across the same repos. Includes priority and duplicate grouping, report age, SLA due time/status, and queue totals. Accepts the same filters as `list_bug_reports` plus optional `sla_hours` overrides by severity. |
+| `bug_stale_report` | Report open issues with no activity for at least `days`, oldest first. Optional `repo`, `severity`, `limit` and `page` filters. |
 | `bug_trend_report` | Raport trendu dla przekazanej listy zgłoszeń, dostępny jako Markdown i JSON. |
 | `get_bug_report` | One report with body, labels and comments. Args: `repo`, `number`. |
 | `triage_bug_report` | Add labels and/or post a comment via the gh CLI. Args: `repo`, `number`, `labels`, `comment`. Without gh auth it returns the exact commands to run instead of writing. |
@@ -37,6 +38,8 @@ reports add 5 each up to 15. Scores cap at 100. The triage vocabulary used
 for this DAO flow includes pex and senis.
 
 Both listing tools accept a 1-based `page` (default 1) for each selected repository and return `pagination` per successfully fetched repository. `next_page` is set when GitHub returns a full page and may lead to an empty page. `limit` counts GitHub results before pull requests are excluded, so a page may contain fewer reports or none; continue while `next_page` is set. Results can shift between pages as issues are updated; use a single repository when paging independently. Queue totals and duplicate groups cover only the fetched page, not the complete backlog.
+
+`bug_stale_report` supports the pex and senis flow with `days` as a whole number from 1 to 366 (default 14). It selects open issues whose `updated_at` is at least that many 24-hour periods before `as_of`, and sorts them from oldest activity. Optional `severity` uses the existing title/body classification. Its `summary` contains the count, oldest matching report (or `null`), and `unknown_activity_count` for issues with missing or invalid `updated_at`; those issues cannot be classified as stale and are excluded from the list. Results and summary cover only the fetched page after the severity filter, and `errors` identifies failed repositories. Pagination and limits follow the listing tools: traverse all pages for a complete backlog, accounting for shifting results.
 
 `bug_queue_report` adds SLA targets of 4 hours for critical reports, 24 hours
 for high, 72 hours for medium and 168 hours for low. Its summary counts unique
